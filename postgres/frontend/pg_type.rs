@@ -8,6 +8,7 @@ mod bytea;
 mod bytea_functions;
 mod integer;
 mod integer_operators;
+pub(crate) mod jsonb;
 mod oid;
 mod oid_alias;
 mod regclass;
