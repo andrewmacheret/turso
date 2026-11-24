@@ -8134,7 +8134,7 @@ fn non_decimal_literal_as_decimal(literal: &str) -> Option<String> {
     Some(format!("{sign}{digits}"))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar, json and inet to TEXT; every array element type), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; numeric and money to REAL; varchar, json and inet to TEXT; every array element type), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, the integer types keep the name they are registered with, and jsonb keeps the name of the jsonb type of core. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// Convert a pg_query TypeName to a Turso AST Type for use in CAST expressions.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -8171,10 +8171,14 @@ fn pg_type_name_to_ast_type(
         ("TIME", _) => "time",
         ("TIMESTAMP", _) => "timestamp",
         ("TIMESTAMPTZ", _) => "timestamptz",
+        // A cast to jsonb converts the value as a jsonb column does, so that
+        // core runs the operators of jsonb on it. A cast to an array of jsonb
+        // converts each element so, and the operators see an array of jsonb.
+        ("JSONB", _) => "jsonb",
         // For CAST expressions, map all text-like PG types to TEXT.
         (
-            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UUID" | "INET" | "JSON" | "JSONB"
-            | "XML" | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
+            "TEXT" | "VARCHAR" | "CHAR" | "BPCHAR" | "NAME" | "UUID" | "INET" | "JSON" | "XML"
+            | "CIDR" | "MACADDR" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY",
             _,
         ) => "TEXT",
         ("BYTEA", false) => "bytea",

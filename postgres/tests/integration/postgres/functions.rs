@@ -971,6 +971,55 @@ fn test_pg_jsonb_arrows_with_parameters(db: TempDatabase) {
     );
 }
 
+/// An earlier version accepted a DEFAULT of a jsonb column that has no cast
+/// to jsonb on assignment, such as `5`. PostgreSQL and this version refuse
+/// such a DEFAULT at CREATE TABLE. A table that has one can still be read, and
+/// a row that takes the DEFAULT gets it as the earlier version gave it.
+#[turso_macros::test]
+fn test_pg_jsonb_column_with_a_default_of_an_earlier_version(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (i int, j jsonb DEFAULT '5')")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (1, '[1]')").unwrap();
+    // Store the DEFAULT as the earlier version stored it. A statement that is
+    // prepared while the connection is nested can write sqlite_schema, and it
+    // commits as any other statement does.
+    let inner = conn.inner();
+    inner.start_nested();
+    let update = inner.prepare_sqlite(
+        "UPDATE sqlite_schema SET sql = replace(sql, 'DEFAULT ''5''', 'DEFAULT 5') \
+         WHERE name = '__turso_ns1_t'",
+    );
+    inner.end_nested();
+    update.unwrap().run_ignore_rows().unwrap();
+    conn.close().unwrap();
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let stored = conn
+        .inner()
+        .prepare_internal("SELECT sql FROM sqlite_schema WHERE name = '__turso_ns1_t'")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert!(
+        stored[0][0].to_string().ends_with("j jsonb DEFAULT 5)"),
+        "{stored:?}"
+    );
+    conn.execute("INSERT INTO t (i) VALUES (2)").unwrap();
+    assert_eq!(
+        query_text(&conn, "SELECT j FROM t ORDER BY i"),
+        vec!["[1]".to_string(), "5".to_string()]
+    );
+    // A new table cannot have such a DEFAULT.
+    let error = conn
+        .execute("CREATE TABLE u (j jsonb DEFAULT 5)")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("default expression is of type"), "{error}");
+}
+
 #[turso_macros::test(mvcc)]
 fn test_pg_containment_with_parameters(db: TempDatabase) {
     let conn = db.connect_postgres();

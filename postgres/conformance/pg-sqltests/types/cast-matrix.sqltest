@@ -819,25 +819,172 @@ expect {
     1
 }
 
-@compat-gap "cast:int4 -> jsonb"
+# PostgreSQL has no cast from jsonb to oid, also when the JSON value is a
+# number.
+test cast-jsonb-to-oid {
+    SELECT '1'::jsonb::oid;
+}
+@sqlstate 42846
+expect error {}
+
+# A cast from jsonb to a float type reads a JSON number. A JSON null is NULL.
+test cast-jsonb-to-float8 {
+    SELECT '1.5'::jsonb::float8::text, '1e2'::jsonb::float4::text, coalesce('null'::jsonb::float8::text, 'none');
+}
+expect {
+    1.5|100|none
+}
+
+test cast-jsonb-array-to-float8-errors {
+    SELECT '[1]'::jsonb::float8;
+}
+@sqlstate 22023
+expect error {}
+
+test cast-jsonb-string-to-float4-errors {
+    SELECT '"1"'::jsonb::float4;
+}
+@sqlstate 22023
+expect error {}
+
+test cast-jsonb-number-out-of-the-range-of-float8-errors {
+    SELECT '1e400'::jsonb::float8;
+}
+@sqlstate 22003
+expect error {}
+
+# A cast from jsonb to an integer type reads a JSON number and rounds it half
+# away from zero, as a cast of a numeric does.
+test cast-jsonb-to-integer-types {
+    SELECT '1.5'::jsonb::int4, '-2.5'::jsonb::int2, '1e2'::jsonb::int8, coalesce('null'::jsonb::int4::text, 'none');
+}
+expect {
+    2|-3|100|none
+}
+
+test cast-jsonb-array-to-int4-errors {
+    SELECT '[1]'::jsonb::int4;
+}
+@sqlstate 22023
+expect error {}
+
+test cast-jsonb-number-out-of-the-range-of-int4-errors {
+    SELECT '3000000000'::jsonb::int4;
+}
+@sqlstate 22003
+expect error {}
+
+test cast-jsonb-to-numeric {
+    SELECT '1.5'::jsonb::numeric;
+}
+expect {
+    1.5
+}
+
+test cast-jsonb-string-to-numeric-errors {
+    SELECT '"1"'::jsonb::numeric;
+}
+@sqlstate 22023
+expect error {}
+
+# A cast from jsonb to boolean reads true and false, and no number.
+test cast-jsonb-to-bool {
+    SELECT 'true'::jsonb::bool, 'false'::jsonb::bool, coalesce('null'::jsonb::bool::text, 'none');
+}
+expect {
+    t|f|none
+}
+
+test cast-jsonb-number-to-bool-errors {
+    SELECT '1'::jsonb::bool;
+}
+@sqlstate 22023
+expect error {}
+
+# PostgreSQL has no cast from jsonb to date, also when the JSON value is a
+# string that holds a date.
+test cast-jsonb-to-date-errors {
+    SELECT '"2020-01-01"'::jsonb::date;
+}
+@sqlstate 42846
+expect error {}
+
+test assign-jsonb-to-date-column-errors {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES ('"2020-01-01"'::jsonb);
+}
+@sqlstate 42804
+expect error {}
+
+# The translator lowers a cast to inet to a cast to text, so tursopg gives the
+# JSON text of the value.
+@compat-gap "cast:jsonb -> inet"
+test cast-jsonb-to-inet {
+    SELECT '"10.0.0.1"'::jsonb::inet;
+}
+@sqlstate 42846
+expect error {}
+expect @tursopg {
+    "10.0.0.1"
+}
+
+# The translator lowers a cast to money to a cast to real, as it does for
+# numeric, so tursopg reads the JSON number.
+@compat-gap "cast:jsonb -> money"
+test cast-jsonb-to-money {
+    SELECT '1.5'::jsonb::money;
+}
+@sqlstate 42846
+expect error {}
+expect @tursopg {
+    1.5
+}
+
+# PostgreSQL casts to jsonb only from json and from the string types.
+test cast-numeric-to-jsonb {
+    SELECT 1.5::jsonb;
+}
+@sqlstate 42846
+expect error {}
+
+test cast-integer-array-to-jsonb {
+    SELECT ARRAY[1]::jsonb;
+}
+@sqlstate 42846
+expect error {}
+
+test cast-varchar-to-jsonb {
+    SELECT '1'::varchar::jsonb;
+}
+expect {
+    1
+}
+
+# A cast to an array of jsonb reads each element as jsonb input.
+test cast-text-literal-to-jsonb-array {
+    SELECT array_length('{"[1]","2"}'::jsonb[], 1);
+}
+expect {
+    2
+}
+
+test cast-text-literal-to-jsonb-array-checks-the-elements {
+    SELECT '{"[1]","x"}'::jsonb[];
+}
+@sqlstate 22P02
+expect error {}
+
 test cast-int4-to-jsonb {
     SELECT 5::jsonb;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    5
-}
 
-@compat-gap "cast:bool -> jsonb"
 test cast-bool-to-jsonb {
     SELECT true::jsonb;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    true
-}
 
 test cast-text-literal-to-uuid {
     SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
@@ -2329,7 +2476,6 @@ expect {
     1
 }
 
-@compat-gap "cast:int4 -> jsonb"
 test assign-int4-to-jsonb-column {
     CREATE TABLE t (c jsonb);
     INSERT INTO t VALUES (5);
@@ -2337,9 +2483,6 @@ test assign-int4-to-jsonb-column {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    5
-}
 
 test assign-jsonb-to-int4-column {
     CREATE TABLE t (c int);
@@ -2357,6 +2500,25 @@ test assign-jsonb-to-text-column {
 expect {
     1
 }
+
+# A jsonb value casts to integer and boolean only where the statement writes
+# the cast, so a jsonb column cannot be assigned to them either.
+test assign-jsonb-column-to-int4-column {
+    CREATE TABLE s (j jsonb);
+    INSERT INTO s VALUES ('1');
+    CREATE TABLE t (c int);
+    INSERT INTO t SELECT j FROM s;
+}
+@sqlstate 42804
+expect error {}
+
+test assign-jsonb-to-bool-column-in-update {
+    CREATE TABLE t (c boolean);
+    INSERT INTO t VALUES (false);
+    UPDATE t SET c = 'true'::jsonb;
+}
+@sqlstate 42804
+expect error {}
 
 test assign-text-literal-to-uuid-column {
     CREATE TABLE t (c uuid);

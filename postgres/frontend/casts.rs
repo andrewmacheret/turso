@@ -10,7 +10,7 @@
 
 use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
-use crate::functions::{built_in_input_error, float8_text};
+use crate::functions::{built_in_input_error, float8_text, format_type};
 use crate::pg_type::{bytea_to_int, check_oid_range, int_to_bytea, type_input, IntegerType};
 use crate::pg_type::{regtype_text, vector_text};
 use crate::text::{encode_bytea, value_text, TextType};
@@ -19,7 +19,8 @@ use turso_core::dialect::CastContext;
 use turso_core::{Connection, LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +42,7 @@ pub(crate) enum CastType {
     Bytea,
     Timestamp,
     TimestampTz,
+    Jsonb,
 }
 
 impl CastType {
@@ -63,6 +65,7 @@ impl CastType {
             Self::Bytea => "bytea",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
+            Self::Jsonb => "jsonb",
         }
     }
 
@@ -90,6 +93,7 @@ impl CastType {
             "bytea" => Self::Bytea,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
+            "jsonb" => Self::Jsonb,
             _ => return None,
         })
     }
@@ -210,6 +214,15 @@ const CASTS: &[Cast] = &[
     cast(Numeric, Float8, I),
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
+    cast(Jsonb, Bool, E),
+    cast(Jsonb, Numeric, E),
+    cast(Jsonb, Int2, E),
+    cast(Jsonb, Int4, E),
+    cast(Jsonb, Int8, E),
+    cast(Jsonb, Float4, E),
+    cast(Jsonb, Float8, E),
+    // FIXME(pg-catalog): PostgreSQL has the assignment cast json → jsonb, and casts text to jsonb only with the input function of jsonb, which is explicit. A json value is text in tursopg, so this row stands for json → jsonb and makes text → jsonb an assignment cast too. A registered json type, with its own row, replaces this one.
+    cast(Text, Jsonb, A),
 ];
 
 /// The `oid` of the first row of `pg_cast`.
@@ -275,21 +288,23 @@ pub(crate) fn resolve(
     if listed || through_text {
         return Ok(Resolution::Convert);
     }
+    Err(missing_cast_error(source.name(), target.name(), context))
+}
+
+/// The error of a cast from the type named `source` to the type named
+/// `target` that PostgreSQL does not have in `context`.
+pub(crate) fn missing_cast_error(source: &str, target: &str, context: CastContext) -> LimboError {
     let (sqlstate, message) = match context {
         CastContext::Assignment => (
             SQLSTATE_DATATYPE_MISMATCH,
-            format!(
-                "a value of type {} cannot be assigned to type {}",
-                source.name(),
-                target.name()
-            ),
+            format!("a value of type {source} cannot be assigned to type {target}"),
         ),
         _ => (
             SQLSTATE_CANNOT_COERCE,
-            format!("cannot cast type {} to {}", source.name(), target.name()),
+            format!("cannot cast type {source} to {target}"),
         ),
     };
-    Err(sqlstate_error(sqlstate, message, None))
+    sqlstate_error(sqlstate, message, None)
 }
 
 pub(crate) fn convert(
@@ -298,6 +313,9 @@ pub(crate) fn convert(
     source: CastType,
     target: CastType,
 ) -> Result<Value> {
+    if source == Jsonb {
+        return convert_from_jsonb(connection, value, target);
+    }
     if let (Value::Text(text), CastType::Text, Some(read)) =
         (value, source, type_input(target.oid()))
     {
@@ -322,6 +340,45 @@ pub(crate) fn convert(
         Text => to_text(connection, value, source),
         Bool => to_bool(value),
         _ => Ok(value.clone()),
+    }
+}
+
+/// The jsonb value whose JSON text is `json` as a value of `target`, as the
+/// casts of PostgreSQL 18 from jsonb give it. A JSON null is NULL. A JSON
+/// number is a value of a number type: an integer type rounds it half away
+/// from zero, as a cast of a numeric does. true and false are booleans. A
+/// value of another kind fails with 22023.
+fn convert_from_jsonb(
+    connection: &Arc<Connection>,
+    json: &Value,
+    target: CastType,
+) -> Result<Value> {
+    let Value::Text(text) = json else {
+        return Err(LimboError::InternalError(
+            "a cast from jsonb needs the JSON text of the value".to_string(),
+        ));
+    };
+    let text = text.as_str();
+    let kind = match text.as_bytes().first() {
+        Some(b'n') => return Ok(Value::Null),
+        Some(b'{') => "object",
+        Some(b'[') => "array",
+        Some(b'"') => "string",
+        Some(b't' | b'f') => "boolean",
+        _ => "numeric",
+    };
+    match (kind, target) {
+        ("numeric", Int2 | Int4 | Int8) => numeric_text_to_integer(text, target),
+        ("numeric", Float4 | Float8 | Numeric) => convert(connection, json, Text, target),
+        ("boolean", Bool) => Ok(Value::from_i64(i64::from(text.starts_with('t')))),
+        _ => Err(sqlstate_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!(
+                "cannot cast jsonb {kind} to type {}",
+                format_type(target.oid(), -1)
+            ),
+            None,
+        )),
     }
 }
 

@@ -108,6 +108,35 @@ expect {
     1|3
 }
 
+# -> gives jsonb for a jsonb value, so a cast of its result follows the casts
+# of jsonb, as in PostgreSQL.
+test jsonb-arrow-result-casts-as-jsonb {
+    SELECT ('{"a":2.5}'::jsonb -> 'a')::int, ('{"a":true}'::jsonb -> 'a')::bool;
+}
+expect {
+    3|t
+}
+
+test jsonb-arrow-result-number-to-bool-errors {
+    SELECT ('{"a":1}'::jsonb -> 'a')::bool;
+}
+@sqlstate 22023
+expect error {}
+
+test jsonb-arrow-result-to-bytea-errors {
+    SELECT ('{"a":1}'::jsonb -> 'a')::bytea;
+}
+@sqlstate 42846
+expect error {}
+
+# -> gives json, which is text in tursopg, for a json value.
+test json-arrow-result-casts-as-text {
+    SELECT ('{"a":[1]}'::json -> 'a')::text;
+}
+expect {
+    [1]
+}
+
 test jsonb-arrows-take-the-last-of-two-equal-keys {
     SELECT '{"a":1,"a":2}'::jsonb ->> 'a', '{"a":1,"a":2}'::jsonb -> 'a';
 }
@@ -183,15 +212,48 @@ expect {
     4
 }
 
+# A debug build of tursopg runs out of stack on the tests of 500 levels. CI
+# runs a release build.
+test jsonb-arrow-of-input-nested-500-levels {
+    SELECT length(((repeat('[', 500) || repeat(']', 500))::jsonb -> 0)::text);
+}
+expect {
+    998
+}
+
+# A jsonb value of tursopg holds at most 500 levels of nested arrays and
+# objects, and a deeper value fails with 22P02. The depth limit of
+# PostgreSQL depends on max_stack_depth.
+@compat-gap "type:jsonb"
 test jsonb-arrow-of-input-nested-1000-levels {
     SELECT length(((repeat('[', 1000) || repeat(']', 1000))::jsonb -> 0)::text);
 }
 expect {
     1998
 }
+@sqlstate 22P02
+expect @tursopg error {}
 
+@compat-gap "type:jsonb"
 test jsonb-arrow-of-deeply-nested-input-errors {
     SELECT (repeat('[', 50000) || repeat(']', 50000))::jsonb -> 0;
+}
+@sqlstate 54001
+expect error {}
+@sqlstate 22P02
+expect @tursopg error {}
+
+# A json value reads as text, so -> reads it to the depth limit of the
+# frontend.
+test json-arrow-of-input-nested-1000-levels {
+    SELECT length(((repeat('[', 1000) || repeat(']', 1000))::json -> 0)::text);
+}
+expect {
+    1998
+}
+
+test json-arrow-of-deeply-nested-input-errors {
+    SELECT (repeat('[', 50000) || repeat(']', 50000))::json -> 0;
 }
 @sqlstate 54001
 expect error {}
@@ -392,8 +454,8 @@ expect @tursopg {
     none
 }
 
-# -> returns text in tursopg, not jsonb, so || joins text on its result,
-# where PostgreSQL joins jsonb values.
+# tursopg has no || for jsonb values, so || joins the texts of the result of
+# -> and of the string literal, where PostgreSQL joins jsonb values.
 @compat-gap "operator:jsonb -> text"
 test jsonb-arrow-result-is-text {
     SELECT ('{"a":[1]}'::jsonb -> 'a') || '[2]';
@@ -594,25 +656,53 @@ expect {
     1|0|0
 }
 
+# A debug build of tursopg runs out of stack on the tests of 500 levels. CI
+# runs a release build.
+test jsonb-contains-input-nested-500-levels {
+    SELECT ((repeat('[', 500) || repeat(']', 500))::jsonb @> (repeat('[', 499) || repeat(']', 499))::jsonb)::int;
+}
+expect {
+    1
+}
+
+test jsonb-contains-objects-nested-500-levels {
+    SELECT ((repeat('{"a":', 500) || '1' || repeat('}', 500))::jsonb @> (repeat('{"a":', 500) || '1' || repeat('}', 500))::jsonb)::int;
+}
+expect {
+    1
+}
+
+# A jsonb value of tursopg holds at most 500 levels of nested arrays and
+# objects, and a deeper value fails with 22P02. The depth limit of
+# PostgreSQL depends on max_stack_depth.
+@compat-gap "type:jsonb"
 test jsonb-contains-input-nested-1000-levels {
     SELECT ((repeat('[', 1000) || repeat(']', 1000))::jsonb @> (repeat('[', 999) || repeat(']', 999))::jsonb)::int;
 }
 expect {
     1
 }
+@sqlstate 22P02
+expect @tursopg error {}
 
+@compat-gap "type:jsonb"
 test jsonb-contains-objects-nested-1000-levels {
     SELECT ((repeat('{"a":', 1000) || '1' || repeat('}', 1000))::jsonb @> (repeat('{"a":', 1000) || '1' || repeat('}', 1000))::jsonb)::int;
 }
 expect {
     1
 }
+@sqlstate 22P02
+expect @tursopg error {}
 
+@compat-gap "type:jsonb"
 test jsonb-contains-of-deeply-nested-input-errors {
     SELECT '[1]'::jsonb @> (repeat('[', 50000) || repeat(']', 50000))::jsonb;
 }
 @sqlstate 54001
 expect error {}
+@sqlstate 22P02
+expect @tursopg error {}
 
 test jsonb-contains-invalid-json-errors {
     SELECT '{"a":1}'::jsonb @> 'not json';

@@ -2,7 +2,7 @@
 //!
 //! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once float4, float8 and text are registered types and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
 
-use crate::casts::{convert, resolve, CastType, CastType::*, Resolution};
+use crate::casts::{convert, missing_cast_error, resolve, CastType, CastType::*, Resolution};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
 use std::sync::Arc;
@@ -109,7 +109,8 @@ fn table_cast(
         _ => NamePlace::CastTarget,
     };
     let CastRule::Table(target) = cast_rule(target, target_place)? else {
-        return Ok(None);
+        check_engine_cast_from_jsonb(source, target, context)?;
+        return Ok(jsonb_to_unmodified_numeric(source, target, target_place));
     };
     let mut source_is_a_guess = false;
     let (source, context) = match source() {
@@ -127,6 +128,9 @@ fn table_cast(
                 if matches!(target, Int2Vector | OidVector) && source.array_dimensions > 0 {
                     return Err(array_to_vector_error(&source, target));
                 }
+                if target == Jsonb {
+                    check_engine_cast_to_jsonb(&source, context)?;
+                }
                 return Ok(None);
             }
         },
@@ -139,6 +143,74 @@ fn table_cast(
         context,
         source_is_a_guess,
     }))
+}
+
+/// FIXME(pg-catalog): The engine decides the casts to the types of `ENGINE_RULE_TYPES`. PostgreSQL casts jsonb to none of them but json, so this refuses the others. The translator lowers a CAST to inet, cidr and macaddr to a CAST to TEXT, and a CAST to money to a CAST to REAL (see `named_cast_type` and `is_lowered_type_name`), so such a cast does not come here and is not refused. Rows in `CASTS` for these types, and types that keep their name in the CAST, replace this.
+/// Fails as PostgreSQL does for a cast of a jsonb value to a built-in type of
+/// `ENGINE_RULE_TYPES` other than json, such as a date.
+fn check_engine_cast_from_jsonb(
+    source: &dyn Fn() -> CastSource,
+    target: &TypeRef,
+    context: CastContext,
+) -> Result<()> {
+    let name = target.name().to_ascii_lowercase();
+    if target.array_dimensions > 0 || name == "json" || !ENGINE_RULE_TYPES.contains(&name.as_str())
+    {
+        return Ok(());
+    }
+    let CastSource::Typed(source) = source() else {
+        return Ok(());
+    };
+    if source.array_dimensions > 0 || !source.name().eq_ignore_ascii_case("jsonb") {
+        return Ok(());
+    }
+    let target_name = crate::catalog::pg_type_oid(&name).map_or(name, |oid| format_type(oid, -1));
+    Err(missing_cast_error("jsonb", &target_name, context))
+}
+
+/// FIXME(pg-catalog): The translator lowers a cast to numeric without a type modifier to a cast to REAL, which the engine decides, and the engine reads the text of a JSON value as a number, also when the value is a string. The cast of PostgreSQL from jsonb to numeric reads only a JSON number. So this casts the jsonb value to numeric by `CASTS`, and the engine stores the number as REAL. A numeric type that needs no modifier lets this cast go through `CASTS` as the others do.
+/// The cast from jsonb to numeric that a cast of a jsonb value to numeric
+/// without a type modifier makes, or None for another cast that the engine
+/// decides.
+fn jsonb_to_unmodified_numeric(
+    source: &dyn Fn() -> CastSource,
+    target: &TypeRef,
+    place: NamePlace,
+) -> Option<TableCast> {
+    let is_unmodified_numeric = place == NamePlace::CastTarget
+        && target.array_dimensions == 0
+        && matches!(&target.identity, TypeIdentity::Name(name) if name.eq_ignore_ascii_case("real"));
+    if !is_unmodified_numeric {
+        return None;
+    }
+    let CastSource::Typed(source) = source() else {
+        return None;
+    };
+    let is_jsonb = source.array_dimensions == 0 && source.name().eq_ignore_ascii_case("jsonb");
+    is_jsonb.then_some(TableCast {
+        source: Jsonb,
+        target: Numeric,
+        context: CastContext::Explicit,
+        source_is_a_guess: false,
+    })
+}
+
+/// FIXME(pg-catalog): The engine decides the casts of the types of `ENGINE_RULE_TYPES` and of arrays. PostgreSQL casts none of them to jsonb but json, so this refuses the others. Their rows in `CASTS` replace this.
+/// Fails as PostgreSQL does for a cast to jsonb of an array, or of a value of
+/// a built-in type of `ENGINE_RULE_TYPES` other than json, such as a date. A
+/// type made by CREATE TYPE or CREATE DOMAIN keeps the rules of the engine.
+fn check_engine_cast_to_jsonb(source: &TypeRef, context: CastContext) -> Result<()> {
+    let name = source.name().to_ascii_lowercase();
+    let is_array = source.array_dimensions > 0;
+    if !is_array && (name == "json" || !ENGINE_RULE_TYPES.contains(&name.as_str())) {
+        return Ok(());
+    }
+    let brackets = if is_array { "[]" } else { "" };
+    Err(missing_cast_error(
+        &format!("{name}{brackets}"),
+        "jsonb",
+        context,
+    ))
 }
 
 /// PostgreSQL has no cast from an array to int2vector or oidvector.
@@ -199,7 +271,9 @@ fn type_arg(arg: &Register) -> Option<CastType> {
 fn needs_conversion(source: CastType, target: CastType) -> bool {
     !matches!(
         (source, target),
-        (Text, Timestamp | TimestampTz) | (Timestamp | TimestampTz, Timestamp | TimestampTz)
+        (Text, Timestamp | TimestampTz | Jsonb)
+            | (Timestamp | TimestampTz, Timestamp | TimestampTz)
+            | (Jsonb, Text)
     )
 }
 
@@ -267,6 +341,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "bytea" => Bytea,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
+        "jsonb" => Jsonb,
         // FIXME(pg-catalog): numeric is registered only with a type modifier. Without one it is REAL, which `is_lowered_type_name` leaves to the engine. A numeric type that needs no modifier lets every numeric go through CASTS.
         "numeric" => Numeric,
         // FIXME(pg-catalog): varchar with a length is cast as text, and its length is checked when the value is stored. A pg_cast row for varchar, with the length coercion function, replaces this.
@@ -303,19 +378,18 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
-        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, name, json, jsonb, inet, cidr, macaddr and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
+        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, name, json, inet, cidr, macaddr and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
         ("text", _) => Text,
         (_, Column | CastTarget | Value) => return None,
     })
 }
 
-/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then json and jsonb, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
+/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then json, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
 /// The built-in types whose casts the engine decides.
 const ENGINE_RULE_TYPES: &[&str] = &[
     "date",
     "time",
     "json",
-    "jsonb",
     "inet",
     "cidr",
     "macaddr",

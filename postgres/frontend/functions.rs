@@ -78,6 +78,40 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             .checking_argument_types(check_date_trunc_types)
             .returning_argument_type(1),
         )
+        // `->`, `#>` and jsonb_extract_path() give a jsonb value for a jsonb
+        // operand and a json value, which is text in tursopg, for a json operand.
+        .extension_function(
+            pg_scalar_function("jsonb_field", FunctionArity::Exact(2), true, |_, args| {
+                let field = exec_jsonb_field(args[0].get_value(), args[1].get_value())?;
+                Ok(field.map_or(Value::Null, Value::build_text))
+            })
+            .returning_argument_type(0),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "jsonb_extract_path",
+                FunctionArity::Variadic,
+                true,
+                |_, args| {
+                    let value = exec_jsonb_extract_path(args)?;
+                    Ok(value.map_or(Value::Null, Value::build_text))
+                },
+            )
+            .returning_argument_type(0),
+        )
+        .extension_function(
+            pg_scalar_function(
+                "jsonb_extract_path_op",
+                FunctionArity::Exact(2),
+                true,
+                |_, args| {
+                    let value =
+                        exec_jsonb_extract_path_op(args[0].get_value(), args[1].get_value())?;
+                    Ok(value.map_or(Value::Null, Value::build_text))
+                },
+            )
+            .returning_argument_type(0),
+        )
         // FIXME(pg-interval): PostgreSQL has no function of this name. It exists
         // because tursopg has no interval type: the translator rewrites
         // `timestamp ± interval literal` into a call of it, and users can also
@@ -377,23 +411,14 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "json_strip_nulls"(FunctionArity::Exact(1), true) => {
             exec_json_strip_nulls(args[0].get_value())?
         },
-        "jsonb_field"(FunctionArity::Exact(2), true) => {
-            exec_jsonb_field(args[0].get_value(), args[1].get_value())?
-        },
         "jsonb_field_text"(FunctionArity::Exact(2), true) => {
             exec_jsonb_field_text(args[0].get_value(), args[1].get_value())?
         },
         "jsonb_contains"(FunctionArity::Exact(2), true) => {
             exec_jsonb_contains(args[0].get_value(), args[1].get_value())?
         },
-        "jsonb_extract_path"(FunctionArity::Variadic, true) => {
-            exec_jsonb_extract_path(args)?
-        },
         "jsonb_extract_path_text"(FunctionArity::Variadic, true) => {
             exec_jsonb_extract_path_text(args)?
-        },
-        "jsonb_extract_path_op"(FunctionArity::Exact(2), true) => {
-            exec_jsonb_extract_path_op(args[0].get_value(), args[1].get_value())?
         },
         "jsonb_extract_path_text_op"(FunctionArity::Exact(2), true) => {
             exec_jsonb_extract_path_text_op(args[0].get_value(), args[1].get_value())?
