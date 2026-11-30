@@ -702,14 +702,17 @@ impl<'a> Ex<'a> {
             }
         }
         let mut ty = None;
-        let mut is_std = false;
+        let mut std_ty = None;
         let like = vs.iter().max_by_key(|v| info_depth(v)).cloned();
         for v in vs {
             match v {
                 Val::Q(_, Some(t)) => ty = Some(t.clone()),
                 Val::Rec(t, _) => ty = Some(t.clone()),
-                Val::Variant(c, _) if matches!(c.as_str(), "Some" | "None" | "Ok" | "Err") => {
-                    is_std = true
+                Val::Variant(c, _) if matches!(c.as_str(), "Some" | "None") => {
+                    std_ty.get_or_insert("Option");
+                }
+                Val::Variant(c, _) if matches!(c.as_str(), "Ok" | "Err") => {
+                    std_ty = Some("Result");
                 }
                 Val::Variant(c, _) => {
                     let e = self.m.enums.keys().find(|e| c.starts_with(&format!("{e}_")));
@@ -718,8 +721,8 @@ impl<'a> Ex<'a> {
                 _ => {}
             }
         }
-        if is_std {
-            ty = Some("Option".into());
+        if let Some(t) = std_ty {
+            ty = Some(t.into());
         }
         let mut qs = vec![];
         for v in vs {
