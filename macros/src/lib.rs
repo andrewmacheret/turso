@@ -1710,3 +1710,35 @@ fn get_caller_file(input: &TokenStream) -> String {
 fn prefix_message(file_path: &str, msg: &LitStr) -> LitStr {
     LitStr::new(&format!("[{}] {}", file_path, msg.value()), msg.span())
 }
+
+/// Marks an item for the Quint model extractor (`tools/quint-extract`).
+///
+/// The attribute does not change the code that the compiler sees. On a struct or an
+/// enum it removes the `#[quint(...)]` attributes of the fields and variants, because
+/// the compiler does not accept them there. The extractor reads them from the source.
+#[proc_macro_attribute]
+pub fn quint(_attr: TokenStream, input: TokenStream) -> TokenStream {
+    let item = match syn::parse::<syn::Item>(input.clone()) {
+        Ok(item) => item,
+        Err(_) => return input,
+    };
+    let is_quint = |a: &syn::Attribute| a.path().is_ident("quint");
+    match item {
+        syn::Item::Struct(mut s) => {
+            for f in s.fields.iter_mut() {
+                f.attrs.retain(|a| !is_quint(a));
+            }
+            quote::quote!(#s).into()
+        }
+        syn::Item::Enum(mut e) => {
+            for v in e.variants.iter_mut() {
+                v.attrs.retain(|a| !is_quint(a));
+                for f in v.fields.iter_mut() {
+                    f.attrs.retain(|a| !is_quint(a));
+                }
+            }
+            quote::quote!(#e).into()
+        }
+        _ => input,
+    }
+}
