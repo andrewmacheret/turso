@@ -1,0 +1,11 @@
+[package]
+name = "quint-extract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Generates a Quint model from Rust code annotated with #[quint(...)]"
+
+[dependencies]
+syn = { version = "2.0.96", features = ["full", "extra-traits"] }
+quote = "1.0.38"
+proc-macro2 = { version = "1.0.93", features = ["span-locations"] }

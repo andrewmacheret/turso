@@ -56,6 +56,7 @@ members = [
     "perf/memory/codspeed",
     "perf/query-batch",
     "tools/dbhash",
+    "tools/quint-extract",
     "sdk-kit",
     "sdk-kit-macros",
     "testing/differential-oracle/sql_gen_prop",

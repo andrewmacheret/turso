@@ -1,0 +1,2371 @@
+//! Generates a Quint module from Rust code annotated with `#[quint(...)]`.
+//!
+//! The extractor parses the Rust files with syn and executes the bodies of the annotated
+//! functions symbolically. Each `#[quint(action)]` function becomes one Quint action. Callees
+//! that are marked `#[quint(inline)]` are inlined. The generated text is a function of the Rust
+//! source only, so `cargo run -p quint-extract -- FILES > model/wal_gen.qnt` reproduces it.
+//!
+//! Attribute vocabulary:
+//! - struct `state`: its fields marked `var` are Quint state variables named `Struct_field`.
+//!   Fields whose type is another `state` struct are followed. Other fields are abstracted away.
+//! - struct `state, per_conn`: as `state`, but each variable is a map from connection to value.
+//! - struct `record`: a Quint record type; fields marked `skip` are dropped.
+//! - enum `sum`: a Quint sum type with variants `Enum_Variant`.
+//! - field `var`, `var, init = "<rust expr>"`, `skip`, `dyn_impl = "<Type>"`.
+//! - fn `action`, `ret`, `inline`, `opaque`, `args(p = "<rust expr>")`, `nondet(p = "<quint set>")`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
+use syn::spanned::Spanned;
+use syn::{
+    BinOp, Block, Expr, FnArg, Item, Lit, Member, Pat, RangeLimits, Signature, Stmt, Type, UnOp,
+};
+
+#[derive(Default, Clone, Debug)]
+struct QAttr {
+    flags: BTreeSet<String>,
+    kv: BTreeMap<String, String>,
+    args: BTreeMap<String, String>,
+    nondet: BTreeMap<String, String>,
+}
+
+impl QAttr {
+    fn has(&self, f: &str) -> bool {
+        self.flags.contains(f)
+    }
+}
+
+fn qattr(attrs: &[syn::Attribute]) -> Option<QAttr> {
+    let mut out = None;
+    for a in attrs {
+        if !a.path().is_ident("quint") {
+            continue;
+        }
+        let mut q = QAttr::default();
+        if let syn::Meta::List(_) = &a.meta {
+            a.parse_nested_meta(|m| {
+                let name = m.path.get_ident().expect("simple name").to_string();
+                if name == "args" || name == "nondet" {
+                    m.parse_nested_meta(|mm| {
+                        let k = mm.path.get_ident().expect("param name").to_string();
+                        let v: syn::LitStr = mm.value()?.parse()?;
+                        if name == "args" {
+                            q.args.insert(k, v.value());
+                        } else {
+                            q.nondet.insert(k, v.value());
+                        }
+                        Ok(())
+                    })
+                } else if m.input.peek(syn::Token![=]) {
+                    let v: syn::LitStr = m.value()?.parse()?;
+                    q.kv.insert(name, v.value());
+                    Ok(())
+                } else {
+                    q.flags.insert(name);
+                    Ok(())
+                }
+            })
+            .unwrap_or_else(|e| panic!("bad #[quint] attribute: {e}"));
+        }
+        out = Some(q);
+    }
+    out
+}
+
+struct FieldDef {
+    name: String,
+    ty: Type,
+    qa: QAttr,
+}
+
+struct StructDef {
+    qa: QAttr,
+    fields: Vec<FieldDef>,
+    line: usize,
+    file: String,
+}
+
+struct FnDef {
+    qa: Option<QAttr>,
+    sig: Signature,
+    block: Block,
+    self_ty: String,
+    line: usize,
+    file: String,
+}
+
+#[derive(Default)]
+struct Model {
+    structs: BTreeMap<String, StructDef>,
+    struct_order: Vec<String>,
+    /// enum name -> variants (name, payload type)
+    enums: BTreeMap<String, Vec<(String, Option<Type>)>>,
+    enum_order: Vec<String>,
+    fns: HashMap<(String, String), FnDef>,
+    trait_defaults: HashMap<(String, String), FnDef>,
+    impls_of: HashMap<String, Vec<String>>,
+    consts: HashMap<String, Expr>,
+}
+
+/// Name of the type after references and transparent wrappers are removed.
+fn tyname(t: &Type) -> String {
+    match t {
+        Type::Reference(r) => tyname(&r.elem),
+        Type::Paren(p) => tyname(&p.elem),
+        Type::Array(a) => format!("[{}]", tyname(&a.elem)),
+        Type::Tuple(t) if t.elems.is_empty() => "()".into(),
+        Type::Tuple(_) => "tuple".into(),
+        Type::TraitObject(o) => {
+            for b in &o.bounds {
+                if let syn::TypeParamBound::Trait(t) = b {
+                    return format!("dyn {}", t.path.segments.last().unwrap().ident);
+                }
+            }
+            "dyn".into()
+        }
+        Type::Path(p) => {
+            let seg = p.path.segments.last().unwrap();
+            let name = seg.ident.to_string();
+            if matches!(name.as_str(), "Arc" | "Box" | "RwLock" | "SpinLock" | "Mutex") {
+                if let syn::PathArguments::AngleBracketed(a) = &seg.arguments {
+                    if let Some(syn::GenericArgument::Type(inner)) = a.args.first() {
+                        return tyname(inner);
+                    }
+                }
+            }
+            name
+        }
+        _ => "?".into(),
+    }
+}
+
+fn generic_arg(t: &Type) -> Option<&Type> {
+    if let Type::Path(p) = t {
+        if let syn::PathArguments::AngleBracketed(a) = &p.path.segments.last()?.arguments {
+            if let Some(syn::GenericArgument::Type(inner)) = a.args.first() {
+                return Some(inner);
+            }
+        }
+    }
+    None
+}
+
+fn array_len(t: &Type) -> Option<usize> {
+    match t {
+        Type::Array(a) => match &a.len {
+            Expr::Lit(l) => match &l.lit {
+                Lit::Int(i) => i.base10_parse().ok(),
+                _ => None,
+            },
+            _ => None,
+        },
+        Type::Reference(r) => array_len(&r.elem),
+        _ => None,
+    }
+}
+
+fn is_int_ty(n: &str) -> bool {
+    matches!(
+        n,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "AtomicU32"
+            | "AtomicU64"
+            | "AtomicUsize"
+            | "NonZeroUsize"
+    )
+}
+
+impl Model {
+    fn load(&mut self, file: &str) {
+        let src = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let ast = syn::parse_file(&src).unwrap_or_else(|e| panic!("{file}: {e}"));
+        for item in ast.items {
+            self.item(item, file);
+        }
+    }
+
+    fn item(&mut self, item: Item, file: &str) {
+        match item {
+            Item::Struct(s) => {
+                let Some(qa) = qattr(&s.attrs) else { return };
+                let name = s.ident.to_string();
+                let fields = s
+                    .fields
+                    .iter()
+                    .filter_map(|f| {
+                        Some(FieldDef {
+                            name: f.ident.as_ref()?.to_string(),
+                            ty: f.ty.clone(),
+                            qa: qattr(&f.attrs).unwrap_or_default(),
+                        })
+                    })
+                    .collect();
+                let line = s.ident.span().start().line;
+                self.struct_order.push(name.clone());
+                self.structs.insert(
+                    name,
+                    StructDef { qa, fields, line, file: file.into() },
+                );
+            }
+            Item::Enum(e) => {
+                let Some(qa) = qattr(&e.attrs) else { return };
+                if !qa.has("sum") {
+                    return;
+                }
+                let name = e.ident.to_string();
+                let vs = e
+                    .variants
+                    .iter()
+                    .map(|v| {
+                        let payload = match &v.fields {
+                            syn::Fields::Unnamed(u) if u.unnamed.len() == 1 => {
+                                Some(u.unnamed[0].ty.clone())
+                            }
+                            _ => None,
+                        };
+                        (v.ident.to_string(), payload)
+                    })
+                    .collect();
+                self.enum_order.push(name.clone());
+                self.enums.insert(name, vs);
+            }
+            Item::Impl(imp) => {
+                let ty = tyname(&imp.self_ty);
+                if let Some((_, tr, _)) = &imp.trait_ {
+                    let tr = tr.segments.last().unwrap().ident.to_string();
+                    self.impls_of.entry(ty.clone()).or_default().push(tr);
+                }
+                for ii in imp.items {
+                    match ii {
+                        syn::ImplItem::Fn(f) => {
+                            let line = f.sig.ident.span().start().line;
+                            let key = (ty.clone(), f.sig.ident.to_string());
+                            let def = FnDef {
+                                qa: qattr(&f.attrs),
+                                sig: f.sig,
+                                block: f.block,
+                                self_ty: ty.clone(),
+                                line,
+                                file: file.into(),
+                            };
+                            // Prefer the annotated definition when cfg variants collide.
+                            if def.qa.is_some() || !self.fns.contains_key(&key) {
+                                self.fns.insert(key, def);
+                            }
+                        }
+                        syn::ImplItem::Const(c) => {
+                            self.consts.insert(format!("{ty}::{}", c.ident), c.expr);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Item::Trait(t) => {
+                let tr = t.ident.to_string();
+                for ti in t.items {
+                    if let syn::TraitItem::Fn(f) = ti {
+                        if let Some(block) = f.default {
+                            let line = f.sig.ident.span().start().line;
+                            self.trait_defaults.insert(
+                                (tr.clone(), f.sig.ident.to_string()),
+                                FnDef {
+                                    qa: qattr(&f.attrs),
+                                    sig: f.sig,
+                                    block,
+                                    self_ty: format!("dyn {tr}"),
+                                    line,
+                                    file: file.into(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Item::Const(c) => {
+                self.consts.insert(c.ident.to_string(), *c.expr);
+            }
+            _ => {}
+        }
+    }
+
+    fn is_state(&self, ty: &str) -> bool {
+        self.structs.get(ty).is_some_and(|s| s.qa.has("state"))
+    }
+
+    fn is_record(&self, ty: &str) -> bool {
+        self.structs.get(ty).is_some_and(|s| s.qa.has("record"))
+    }
+
+    fn find_fn(&self, ty: &str, m: &str) -> Option<&FnDef> {
+        if let Some(f) = self.fns.get(&(ty.to_string(), m.to_string())) {
+            return Some(f);
+        }
+        for tr in self.impls_of.get(ty).into_iter().flatten() {
+            if let Some(f) = self.trait_defaults.get(&(tr.clone(), m.to_string())) {
+                return Some(f);
+            }
+        }
+        None
+    }
+
+    /// Quint type of a Rust type, or None if the type is abstracted away.
+    fn qty(&self, t: &Type) -> Option<String> {
+        let n = tyname(t);
+        if is_int_ty(&n) {
+            return Some("int".into());
+        }
+        match n.as_str() {
+            "bool" | "AtomicBool" => return Some("bool".into()),
+            "()" => return Some("int".into()),
+            "LimboError" => return Some("str".into()),
+            "TursoRwLock" => return Some("TursoRwLock".into()),
+            "Option" | "Result" => {
+                let inner = generic_arg(t).map(|a| self.qty(a)).unwrap_or(Some("int".into()))?;
+                return Some(format!("{{ tag: str, v: {inner} }}"));
+            }
+            _ => {}
+        }
+        if let Type::Array(a) = t {
+            return Some(format!("int -> {}", self.qty(&a.elem)?));
+        }
+        if self.enums.contains_key(&n) || self.is_record(&n) {
+            return Some(n);
+        }
+        None
+    }
+
+    fn default_q(&self, t: &Type) -> String {
+        let n = tyname(t);
+        if is_int_ty(&n) || n == "()" {
+            return "0".into();
+        }
+        match n.as_str() {
+            "bool" | "AtomicBool" => "false".into(),
+            "LimboError" => "\"\"".into(),
+            "Option" | "Result" => {
+                let inner = generic_arg(t).map(|a| self.default_q(a)).unwrap_or("0".into());
+                format!("{{ tag: \"None\", v: {inner} }}")
+            }
+            _ => {
+                if let Some(vs) = self.enums.get(&n) {
+                    let (v, p) = &vs[0];
+                    match p {
+                        Some(p) => format!("{n}_{v}({})", self.default_q(p)),
+                        None => format!("{n}_{v}"),
+                    }
+                } else if let Some(s) = self.structs.get(&n) {
+                    let fs: Vec<String> = s
+                        .fields
+                        .iter()
+                        .filter(|f| !f.qa.has("skip"))
+                        .map(|f| format!("{}: {}", f.name, self.default_q(&f.ty)))
+                        .collect();
+                    format!("{{ {} }}", fs.join(", "))
+                } else {
+                    panic!("no default value for type {n}")
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct VarPlace {
+    name: String,
+    idx: Vec<String>,
+    /// Rust type of the place after indexing.
+    ty: String,
+}
+
+#[derive(Clone, Debug)]
+enum Val {
+    /// A Quint expression with an optional Rust type name.
+    Q(String, Option<String>),
+    Str(String),
+    Unit,
+    Opaque,
+    Var(VarPlace),
+    /// A path into a `state` struct.
+    Obj(String),
+    Variant(String, Option<Box<Val>>),
+    Rec(String, Vec<(String, Val)>),
+    Tuple(Vec<Val>),
+    Range(Box<Val>, Box<Val>, bool),
+    Closure(Box<syn::ExprClosure>),
+}
+
+impl PartialEq for Val {
+    fn eq(&self, o: &Val) -> bool {
+        format!("{self:?}") == format!("{o:?}")
+    }
+}
+
+fn q(s: impl Into<String>) -> Val {
+    Val::Q(s.into(), None)
+}
+
+#[derive(Clone)]
+struct Path {
+    conds: Vec<String>,
+    st: BTreeMap<String, String>,
+    locals: Vec<Vec<(String, Val)>>,
+}
+
+impl Path {
+    fn lookup(&self, n: &str) -> Option<Val> {
+        for s in self.locals.iter().rev() {
+            for (k, v) in s.iter().rev() {
+                if k == n {
+                    return Some(v.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn bind(&mut self, n: &str, v: Val) {
+        self.locals.last_mut().unwrap().push((n.into(), v));
+    }
+
+    fn assign(&mut self, n: &str, v: Val) {
+        for s in self.locals.iter_mut().rev() {
+            for (k, slot) in s.iter_mut().rev() {
+                if k == n {
+                    *slot = v;
+                    return;
+                }
+            }
+        }
+        panic!("assignment to unknown local {n}");
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Out {
+    V(Val),
+    Ret(Val),
+    Brk,
+    Cont,
+}
+
+type Res = Vec<(Path, Out)>;
+
+struct VarInfo {
+    qty: String,
+    rust_ty: Type,
+    per_conn: bool,
+    init: Option<String>,
+}
+
+struct Ex<'a> {
+    m: &'a Model,
+    vars: &'a BTreeMap<String, VarInfo>,
+    binds: Vec<String>,
+    nondets: Vec<String>,
+    asserts: Vec<String>,
+    tmp: usize,
+    self_ty: Vec<String>,
+    ctx: String,
+}
+
+fn is_simple(e: &str) -> bool {
+    e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '-')
+        || (e.ends_with(".get(c)")
+            && e[..e.len() - 7].chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+}
+
+fn and_all(cs: &[String]) -> String {
+    match cs.len() {
+        0 => "true".into(),
+        1 => cs[0].clone(),
+        _ => format!("and {{ {} }}", cs.join(", ")),
+    }
+}
+
+fn not(c: &str) -> String {
+    match c {
+        "true" => "false".into(),
+        "false" => "true".into(),
+        _ => format!("not({c})"),
+    }
+}
+
+/// How much type information a value carries: a Quint expression has a full type, and each
+/// level of `Some`/`Ok` payload adds one level.
+fn info_depth(v: &Val) -> usize {
+    match v {
+        Val::Q(..) => 100,
+        Val::Variant(c, Some(p)) if c == "Some" || c == "Ok" => 1 + info_depth(p),
+        Val::Variant(..) => 0,
+        _ => 1,
+    }
+}
+
+fn int_lit(v: &Val) -> Option<i128> {
+    match v {
+        Val::Q(s, _) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+impl<'a> Ex<'a> {
+    fn fail(&self, msg: impl std::fmt::Display) -> ! {
+        panic!("quint-extract: in {}: {msg}", self.ctx)
+    }
+
+    fn hoist(&mut self, e: String) -> String {
+        if is_simple(&e) {
+            return e;
+        }
+        let n = format!("t{}", self.tmp);
+        self.tmp += 1;
+        self.binds.push(format!("val {n} = {e}"));
+        n
+    }
+
+    fn nondet(&mut self) -> String {
+        let n = format!("nd{}", self.nondets.len());
+        self.nondets.push(format!("nondet {n} = oneOf(Set(true, false))"));
+        n
+    }
+
+    fn assert(&mut self, p: &Path, cond: String) {
+        if cond == "true" {
+            return;
+        }
+        let pc = and_all(&p.conds);
+        let a = if pc == "true" { cond } else { format!("({pc}) implies ({cond})") };
+        let a = self.hoist(a);
+        self.asserts.push(a);
+    }
+
+    fn base(&self, name: &str) -> String {
+        let vi = &self.vars[name];
+        if vi.per_conn {
+            format!("{name}.get(c)")
+        } else {
+            name.to_string()
+        }
+    }
+
+    fn read_var(&mut self, p: &Path, vp: &VarPlace) -> String {
+        let mut cur = p.st.get(&vp.name).cloned().unwrap_or_else(|| self.base(&vp.name));
+        for i in &vp.idx {
+            cur = format!("mget({cur}, {i})");
+        }
+        cur
+    }
+
+    fn write_var(&mut self, p: &mut Path, vp: &VarPlace, v: String) {
+        let v = self.hoist(v);
+        let new = if vp.idx.is_empty() {
+            v
+        } else {
+            assert_eq!(vp.idx.len(), 1, "nested indexing");
+            let cur = p.st.get(&vp.name).cloned().unwrap_or_else(|| self.base(&vp.name));
+            self.hoist(format!("{cur}.put({}, {v})", vp.idx[0]))
+        };
+        p.st.insert(vp.name.clone(), new);
+    }
+
+    /// True if a place of this Rust type is read on use (it is not an atomic, a lock or an array).
+    fn plain(ty: &str) -> bool {
+        !(ty.starts_with("Atomic") || ty == "TursoRwLock" || ty.starts_with('['))
+    }
+
+    fn rv(&mut self, p: &Path, v: Val) -> Val {
+        match v {
+            Val::Var(vp) if Self::plain(&vp.ty) => {
+                let e = self.read_var(p, &vp);
+                Val::Q(e, Some(vp.ty))
+            }
+            v => v,
+        }
+    }
+
+    fn to_q(&mut self, v: &Val, dflt: Option<&str>) -> Option<String> {
+        Some(match v {
+            Val::Q(e, _) => e.clone(),
+            Val::Str(s) => format!("\"{s}\""),
+            Val::Unit => "0".into(),
+            Val::Tuple(vs) => {
+                let es: Option<Vec<String>> = vs.iter().map(|v| self.to_q(v, None)).collect();
+                format!("({})", es?.join(", "))
+            }
+            Val::Rec(_, fs) => {
+                let mut parts = vec![];
+                for (k, v) in fs {
+                    parts.push(format!("{k}: {}", self.to_q(v, None)?));
+                }
+                format!("{{ {} }}", parts.join(", "))
+            }
+            Val::Variant(c, pl) => {
+                let pq = match pl {
+                    Some(p) => Some(self.to_q(p, None)?),
+                    None => None,
+                };
+                let d = dflt.unwrap_or("0").to_string();
+                match c.as_str() {
+                    "Some" | "Ok" => format!("{{ tag: \"{c}\", v: {} }}", pq.unwrap_or(d)),
+                    "None" => format!("{{ tag: \"None\", v: {d} }}"),
+                    "Err" => format!("{{ tag: {}, v: {d} }}", pq.unwrap_or("\"Err\"".into())),
+                    _ => match pq {
+                        Some(pq) => format!("{c}({pq})"),
+                        None => c.clone(),
+                    },
+                }
+            }
+            _ => return None,
+        })
+    }
+
+    /// Quint text of `v`. A std variant without a payload borrows its default payload from
+    /// `like`, a value of the same type, so that every branch of a merge has one Quint type.
+    fn to_q_like(&mut self, v: &Val, like: Option<&Val>) -> Option<String> {
+        let Val::Variant(c, pl) = v else { return self.to_q(v, None) };
+        if !matches!(c.as_str(), "Some" | "Ok" | "None" | "Err") {
+            return self.to_q(v, None);
+        }
+        let lp = match like {
+            Some(Val::Variant(lc, Some(x))) if lc == "Some" || lc == "Ok" => Some((**x).clone()),
+            Some(Val::Q(e, _)) => Some(q(format!("{e}.v"))),
+            _ => None,
+        };
+        let d = match &lp {
+            Some(x) => self.to_q(x, None)?,
+            None => "0".into(),
+        };
+        Some(match (c.as_str(), pl) {
+            ("Some" | "Ok", Some(p)) => {
+                format!("{{ tag: \"{c}\", v: {} }}", self.to_q_like(p, lp.as_ref())?)
+            }
+            ("Some" | "Ok", None) => format!("{{ tag: \"{c}\", v: {d} }}"),
+            ("None", _) => format!("{{ tag: \"None\", v: {d} }}"),
+            (_, Some(e)) => format!("{{ tag: {}, v: {d} }}", self.to_q(e, None)?),
+            (_, None) => format!("{{ tag: \"Err\", v: {d} }}"),
+        })
+    }
+
+    fn std_payload(&mut self, v: &Val) -> Option<String> {
+        match v {
+            Val::Variant(c, Some(p)) if c == "Some" || c == "Ok" => self.to_q(p, None),
+            Val::Variant(c, None) if c == "Ok" => Some("0".into()),
+            Val::Q(e, Some(t)) if t == "Option" || t == "Result" => Some(format!("{e}.v")),
+            _ => None,
+        }
+    }
+
+    /// Merge values that flow from disjoint paths: `if c0 then v0 else if c1 then v1 ... else vn`.
+    fn merge_vals(&mut self, cs: &[String], vs: &[Val]) -> Option<Val> {
+        if vs.iter().all(|v| *v == vs[0]) {
+            return Some(vs[0].clone());
+        }
+        if vs.iter().any(|v| matches!(v, Val::Opaque)) {
+            return Some(Val::Opaque);
+        }
+        if let Val::Variant(c0, _) = &vs[0] {
+            if vs.iter().all(|v| matches!(v, Val::Variant(c, _) if c == c0)) {
+                let pls: Vec<Option<Val>> = vs
+                    .iter()
+                    .map(|v| match v {
+                        Val::Variant(_, p) => p.as_deref().cloned(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                if pls.iter().all(|p| p.is_some()) {
+                    let pls: Vec<Val> = pls.into_iter().map(|p| p.unwrap()).collect();
+                    let m = self.merge_vals(cs, &pls)?;
+                    return Some(Val::Variant(c0.clone(), Some(Box::new(m))));
+                }
+            }
+        }
+        if let Val::Tuple(t0) = &vs[0] {
+            if vs.iter().all(|v| matches!(v, Val::Tuple(t) if t.len() == t0.len())) {
+                let mut out = vec![];
+                for i in 0..t0.len() {
+                    let col: Vec<Val> = vs
+                        .iter()
+                        .map(|v| match v {
+                            Val::Tuple(t) => t[i].clone(),
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    out.push(self.merge_vals(cs, &col)?);
+                }
+                return Some(Val::Tuple(out));
+            }
+        }
+        let mut ty = None;
+        let mut is_std = false;
+        let like = vs.iter().max_by_key(|v| info_depth(v)).cloned();
+        for v in vs {
+            match v {
+                Val::Q(_, Some(t)) => ty = Some(t.clone()),
+                Val::Rec(t, _) => ty = Some(t.clone()),
+                Val::Variant(c, _) if matches!(c.as_str(), "Some" | "None" | "Ok" | "Err") => {
+                    is_std = true
+                }
+                Val::Variant(c, _) => {
+                    let e = self.m.enums.keys().find(|e| c.starts_with(&format!("{e}_")));
+                    ty = e.cloned();
+                }
+                _ => {}
+            }
+        }
+        if is_std {
+            ty = Some("Option".into());
+        }
+        let mut qs = vec![];
+        for v in vs {
+            qs.push(self.to_q_like(v, like.as_ref())?);
+        }
+        let mut acc = qs.last().unwrap().clone();
+        for i in (0..qs.len() - 1).rev() {
+            acc = format!("if ({}) {} else {}", cs[i], qs[i], acc);
+        }
+        Some(Val::Q(self.hoist(acc), ty))
+    }
+
+    /// Merge paths with the same kind of outcome into one path per kind.
+    fn merge(&mut self, res: Res) -> Res {
+        if res.len() <= 1 {
+            return res;
+        }
+        let mut groups: Vec<(u8, Vec<(Path, Out)>)> = vec![];
+        for (p, o) in res {
+            let k = match &o {
+                Out::V(_) => 0,
+                Out::Ret(_) => 1,
+                Out::Brk => 2,
+                Out::Cont => 3,
+            };
+            match groups.iter_mut().find(|g| g.0 == k) {
+                Some(g) => g.1.push((p, o)),
+                None => groups.push((k, vec![(p, o)])),
+            }
+        }
+        let mut out = vec![];
+        for (_, g) in groups {
+            match self.merge_group(&g) {
+                Some(m) => out.push(m),
+                None => out.extend(g),
+            }
+        }
+        out
+    }
+
+    fn merge_group(&mut self, g: &[(Path, Out)]) -> Option<(Path, Out)> {
+        if g.len() == 1 {
+            return Some(g[0].clone());
+        }
+        let mut k = 0;
+        'outer: loop {
+            for (p, _) in g {
+                if p.conds.len() <= k || p.conds[k] != g[0].0.conds[k] {
+                    break 'outer;
+                }
+            }
+            k += 1;
+        }
+        let cs: Vec<String> = g.iter().map(|(p, _)| and_all(&p.conds[k..])).collect();
+        let cs: Vec<String> = cs.into_iter().map(|c| self.hoist(c)).collect();
+        let mut np = g[0].0.clone();
+        np.conds.truncate(k);
+        let keys: BTreeSet<String> = g.iter().flat_map(|(p, _)| p.st.keys().cloned()).collect();
+        for key in keys {
+            let vs: Vec<Val> = g
+                .iter()
+                .map(|(p, _)| q(p.st.get(&key).cloned().unwrap_or_else(|| self.base(&key))))
+                .collect();
+            let Val::Q(e, _) = self.merge_vals(&cs, &vs)? else { return None };
+            np.st.insert(key, e);
+        }
+        for (si, scope) in g[0].0.locals.iter().enumerate() {
+            for (li, (name, _)) in scope.iter().enumerate() {
+                let mut vs = vec![];
+                for (p, _) in g {
+                    let s = p.locals.get(si)?;
+                    let (n2, v2) = s.get(li)?;
+                    if n2 != name || s.len() != scope.len() {
+                        return None;
+                    }
+                    vs.push(v2.clone());
+                }
+                np.locals[si][li].1 = self.merge_vals(&cs, &vs)?;
+            }
+            for (p, _) in g {
+                if p.locals.len() != g[0].0.locals.len() {
+                    return None;
+                }
+            }
+        }
+        let out = match &g[0].1 {
+            Out::V(_) | Out::Ret(_) => {
+                let vs: Vec<Val> = g
+                    .iter()
+                    .map(|(_, o)| match o {
+                        Out::V(v) | Out::Ret(v) => v.clone(),
+                        _ => unreachable!(),
+                    })
+                    .collect();
+                let v = self.merge_vals(&cs, &vs)?;
+                if matches!(g[0].1, Out::V(_)) {
+                    Out::V(v)
+                } else {
+                    Out::Ret(v)
+                }
+            }
+            o => o.clone(),
+        };
+        Some((np, out))
+    }
+
+    fn cond_of(&mut self, v: &Val) -> String {
+        match v {
+            Val::Q(e, _) => e.clone(),
+            Val::Opaque => self.nondet(),
+            _ => self.fail(format!("not a condition: {v:?}")),
+        }
+    }
+
+    fn fork(&mut self, p: Path, c: &str) -> (Option<Path>, Option<Path>) {
+        match c {
+            "true" => (Some(p), None),
+            "false" => (None, Some(p)),
+            _ => {
+                let c = self.hoist(c.to_string());
+                let mut a = p.clone();
+                a.conds.push(c.clone());
+                let mut b = p;
+                b.conds.push(not(&c));
+                (Some(a), Some(b))
+            }
+        }
+    }
+
+    /// Evaluate expressions in order; a path that leaves early keeps its outcome.
+    fn ev_all(&mut self, p: Path, es: &[&Expr]) -> Vec<(Path, Result<Vec<Val>, Out>)> {
+        let mut states = vec![(p, Ok(vec![]))];
+        for e in es {
+            let mut next = vec![];
+            for (p, r) in states {
+                match r {
+                    Err(o) => next.push((p, Err(o))),
+                    Ok(vals) => {
+                        for (p2, o) in self.ev(p, e) {
+                            match o {
+                                Out::V(v) => {
+                                    let v = self.rv(&p2, v);
+                                    let mut vs = vals.clone();
+                                    vs.push(v);
+                                    next.push((p2, Ok(vs)));
+                                }
+                                o => next.push((p2, Err(o))),
+                            }
+                        }
+                    }
+                }
+            }
+            states = next;
+        }
+        states
+    }
+
+    fn with_vals(
+        &mut self,
+        p: Path,
+        es: &[&Expr],
+        mut f: impl FnMut(&mut Self, Path, Vec<Val>) -> Res,
+    ) -> Res {
+        let mut out = vec![];
+        for (p, r) in self.ev_all(p, es) {
+            match r {
+                Err(o) => out.push((p, o)),
+                Ok(vs) => out.extend(f(self, p, vs)),
+            }
+        }
+        out
+    }
+
+    fn ev1(&mut self, p: &mut Path, e: &Expr) -> Val {
+        let mut r = self.ev(p.clone(), e);
+        if r.len() != 1 {
+            self.fail(format!("expression forks: {}", quote::quote!(#e)));
+        }
+        let (np, o) = r.pop().unwrap();
+        *p = np;
+        match o {
+            Out::V(v) => v,
+            _ => self.fail("expression leaves early"),
+        }
+    }
+
+    fn resolve_self(&self, s: &str) -> String {
+        if s == "Self" {
+            self.self_ty.last().cloned().unwrap_or_default()
+        } else {
+            s.to_string()
+        }
+    }
+
+    fn path_segs(&self, path: &syn::Path) -> Vec<String> {
+        let mut v: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if let Some(f) = v.first_mut() {
+            *f = self.resolve_self(f);
+        }
+        v
+    }
+
+    fn const_val(&mut self, name: &str) -> Option<Val> {
+        match name {
+            "u32::MAX" => return Some(q("4294967295")),
+            "u64::MAX" | "usize::MAX" => return Some(q("18446744073709551615")),
+            _ => {}
+        }
+        let e = self.m.consts.get(name)?.clone();
+        let mut p = Path { conds: vec![], st: BTreeMap::new(), locals: vec![vec![]] };
+        Some(self.ev1(&mut p, &e))
+    }
+
+    fn path_val(&mut self, p: &Path, path: &syn::Path) -> Val {
+        let segs = self.path_segs(path);
+        if segs.len() == 1 {
+            let n = &segs[0];
+            if let Some(v) = p.lookup(n) {
+                return v;
+            }
+            if n == "None" {
+                return Val::Variant("None".into(), None);
+            }
+            if let Some(v) = self.const_val(n) {
+                return v;
+            }
+            self.fail(format!("unknown name {n}"));
+        }
+        let ty = &segs[segs.len() - 2];
+        let last = &segs[segs.len() - 1];
+        if self.m.enums.contains_key(ty) {
+            return Val::Variant(format!("{ty}_{last}"), None);
+        }
+        if let Some(v) = self.const_val(&format!("{ty}::{last}")) {
+            return v;
+        }
+        Val::Str(format!("{ty}_{last}"))
+    }
+
+    fn binop(&mut self, op: &BinOp, a: Val, b: Val) -> Val {
+        if let (Some(x), Some(y)) = (int_lit(&a), int_lit(&b)) {
+            let r = match op {
+                BinOp::Add(_) => Some((x + y).to_string()),
+                BinOp::Sub(_) => Some((x - y).to_string()),
+                BinOp::Eq(_) => Some((x == y).to_string()),
+                BinOp::Ne(_) => Some((x != y).to_string()),
+                BinOp::Lt(_) => Some((x < y).to_string()),
+                BinOp::Le(_) => Some((x <= y).to_string()),
+                BinOp::Gt(_) => Some((x > y).to_string()),
+                BinOp::Ge(_) => Some((x >= y).to_string()),
+                _ => None,
+            };
+            if let Some(r) = r {
+                return q(r);
+            }
+        }
+        if matches!(a, Val::Opaque) || matches!(b, Val::Opaque) {
+            return Val::Opaque;
+        }
+        let ty = match &a {
+            Val::Q(_, t) => t.clone(),
+            _ => None,
+        };
+        let x = self.to_q(&a, None).unwrap_or_else(|| self.fail(format!("operand {a:?}")));
+        let y = self.to_q(&b, None).unwrap_or_else(|| self.fail(format!("operand {b:?}")));
+        let (s, arith) = match op {
+            BinOp::Add(_) => ("+", true),
+            BinOp::Sub(_) => ("-", true),
+            BinOp::Mul(_) => ("*", true),
+            BinOp::Eq(_) => ("==", false),
+            BinOp::Ne(_) => ("!=", false),
+            BinOp::Lt(_) => ("<", false),
+            BinOp::Le(_) => ("<=", false),
+            BinOp::Gt(_) => (">", false),
+            BinOp::Ge(_) => (">=", false),
+            _ => self.fail(format!("unsupported operator {}", quote::quote!(#op))),
+        };
+        Val::Q(format!("({x} {s} {y})"), if arith { ty } else { None })
+    }
+
+    fn ev_block(&mut self, p: Path, b: &Block) -> Res {
+        let mut p = p;
+        p.locals.push(vec![]);
+        let mut cur: Res = vec![(p, Out::V(Val::Unit))];
+        for (i, s) in b.stmts.iter().enumerate() {
+            let last = i + 1 == b.stmts.len();
+            let mut next = vec![];
+            for (p, o) in cur {
+                if !matches!(o, Out::V(_)) {
+                    next.push((p, o));
+                    continue;
+                }
+                next.extend(self.ev_stmt(p, s, last));
+            }
+            cur = self.merge(next);
+        }
+        for (p, _) in cur.iter_mut() {
+            p.locals.pop();
+        }
+        cur
+    }
+
+    fn ev_stmt(&mut self, p: Path, s: &Stmt, last: bool) -> Res {
+        match s {
+            Stmt::Local(l) => {
+                let Some(init) = &l.init else { self.fail("let without init") };
+                let mut out = vec![];
+                for (p, o) in self.ev(p, &init.expr) {
+                    let v = match o {
+                        Out::V(v) => self.rv(&p, v),
+                        o => {
+                            out.push((p, o));
+                            continue;
+                        }
+                    };
+                    for (p, m) in self.pmatch(p, &l.pat, &v) {
+                        match m {
+                            Some(bs) => {
+                                let mut p = p;
+                                for (k, v) in bs {
+                                    p.bind(&k, v);
+                                }
+                                out.push((p, Out::V(Val::Unit)));
+                            }
+                            None => {
+                                let Some((_, div)) = &init.diverge else {
+                                    self.fail("refutable let without else")
+                                };
+                                for (p, o) in self.ev(p, div) {
+                                    if matches!(o, Out::V(_)) {
+                                        self.fail("let-else block does not diverge");
+                                    }
+                                    out.push((p, o));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
+            Stmt::Expr(e, semi) => {
+                let r = self.ev(p, e);
+                if semi.is_some() || !last {
+                    r.into_iter()
+                        .map(|(p, o)| match o {
+                            Out::V(_) => (p, Out::V(Val::Unit)),
+                            o => (p, o),
+                        })
+                        .collect()
+                } else {
+                    r
+                }
+            }
+            Stmt::Macro(m) => self.ev_macro(p, &m.mac),
+            Stmt::Item(_) => vec![(p, Out::V(Val::Unit))],
+        }
+    }
+
+    fn ev_macro(&mut self, p: Path, mac: &syn::Macro) -> Res {
+        let name = mac.path.segments.last().unwrap().ident.to_string();
+        match name.as_str() {
+            "turso_assert" => {
+                let cond = mac
+                    .parse_body_with(|input: syn::parse::ParseStream| {
+                        let e: Expr = input.parse()?;
+                        let _: proc_macro2::TokenStream = input.parse()?;
+                        Ok(e)
+                    })
+                    .unwrap_or_else(|e| self.fail(e));
+                self.with_vals(p, &[&cond], |s, p, vs| {
+                    if let Val::Q(c, _) = &vs[0] {
+                        let c = c.clone();
+                        s.assert(&p, c);
+                    }
+                    vec![(p, Out::V(Val::Unit))]
+                })
+            }
+            "matches" => {
+                let (e, pat) = mac
+                    .parse_body_with(|input: syn::parse::ParseStream| {
+                        let e: Expr = input.parse()?;
+                        let _: syn::Token![,] = input.parse()?;
+                        let pat = Pat::parse_multi_with_leading_vert(input)?;
+                        Ok((e, pat))
+                    })
+                    .unwrap_or_else(|e| self.fail(e));
+                self.with_vals(p, &[&e], |s, p, vs| {
+                    s.pmatch(p, &pat, &vs[0])
+                        .into_iter()
+                        .map(|(p, m)| (p, Out::V(q(m.is_some().to_string()))))
+                        .collect()
+                })
+            }
+            "trace" | "debug" | "info" | "warn" | "error" | "turso_debug_assert" | "instrument" => {
+                vec![(p, Out::V(Val::Unit))]
+            }
+            _ => self.fail(format!("unsupported macro {name}!")),
+        }
+    }
+
+    fn ev(&mut self, p: Path, e: &Expr) -> Res {
+        match e {
+            Expr::Lit(l) => vec![(p, Out::V(self.lit(&l.lit)))],
+            Expr::Paren(x) => self.ev(p, &x.expr),
+            Expr::Group(x) => self.ev(p, &x.expr),
+            Expr::Reference(x) => self.ev(p, &x.expr),
+            Expr::Cast(x) => self.ev(p, &x.expr),
+            Expr::Path(x) => {
+                let v = self.path_val(&p, &x.path);
+                vec![(p, Out::V(v))]
+            }
+            Expr::Tuple(t) => {
+                if t.elems.is_empty() {
+                    return vec![(p, Out::V(Val::Unit))];
+                }
+                let es: Vec<&Expr> = t.elems.iter().collect();
+                self.with_vals(p, &es, |_, p, vs| vec![(p, Out::V(Val::Tuple(vs)))])
+            }
+            Expr::Field(f) => {
+                let mut out = vec![];
+                for (p, o) in self.ev(p, &f.base) {
+                    match o {
+                        Out::V(v) => {
+                            let v = self.rv(&p, v);
+                            let r = self.field(v, &f.member);
+                            let r = self.rv(&p, r);
+                            out.push((p, Out::V(r)));
+                        }
+                        o => out.push((p, o)),
+                    }
+                }
+                out
+            }
+            Expr::Index(ix) => self.with_vals(p, &[&ix.expr, &ix.index], |s, p, vs| {
+                let r = match (&vs[0], &vs[1]) {
+                    (Val::Var(vp), Val::Q(i, _)) => {
+                        let mut vp = vp.clone();
+                        vp.idx.push(i.clone());
+                        vp.ty = vp.ty.trim_start_matches('[').trim_end_matches(']').to_string();
+                        Val::Var(vp)
+                    }
+                    (Val::Opaque, _) => Val::Opaque,
+                    (a, b) => s.fail(format!("unsupported index {a:?}[{b:?}]")),
+                };
+                vec![(p, Out::V(r))]
+            }),
+            Expr::Range(r) => {
+                let (Some(a), Some(b)) = (&r.start, &r.end) else {
+                    self.fail("open range outside of a loop")
+                };
+                let incl = matches!(r.limits, RangeLimits::Closed(_));
+                self.with_vals(p, &[a, b], |_, p, vs| {
+                    vec![(
+                        p,
+                        Out::V(Val::Range(Box::new(vs[0].clone()), Box::new(vs[1].clone()), incl)),
+                    )]
+                })
+            }
+            Expr::Unary(u) => self.with_vals(p, &[&u.expr], |s, p, vs| {
+                let v = vs[0].clone();
+                let r = match (&u.op, &v) {
+                    (UnOp::Deref(_), _) => v,
+                    (_, Val::Opaque) => Val::Opaque,
+                    (UnOp::Not(_), _) => {
+                        let c = s.cond_of(&v);
+                        q(not(&c))
+                    }
+                    (UnOp::Neg(_), Val::Q(x, t)) => Val::Q(
+                        if x.parse::<i128>().is_ok() { format!("-{x}") } else { format!("(-{x})") },
+                        t.clone(),
+                    ),
+                    _ => s.fail("unsupported unary operator"),
+                };
+                vec![(p, Out::V(r))]
+            }),
+            Expr::Binary(b) => match b.op {
+                BinOp::And(_) | BinOp::Or(_) => {
+                    let is_and = matches!(b.op, BinOp::And(_));
+                    let mut out = vec![];
+                    for (p, o) in self.ev(p, &b.left) {
+                        let v = match o {
+                            Out::V(v) => self.rv(&p, v),
+                            o => {
+                                out.push((p, o));
+                                continue;
+                            }
+                        };
+                        let c = self.cond_of(&v);
+                        let (t, f) = self.fork(p, &c);
+                        let (cont, short) = if is_and { (t, f) } else { (f, t) };
+                        if let Some(sp) = short {
+                            out.push((sp, Out::V(q((!is_and).to_string()))));
+                        }
+                        if let Some(cp) = cont {
+                            for (p, o) in self.ev(cp, &b.right) {
+                                match o {
+                                    Out::V(v) => {
+                                        let v = self.rv(&p, v);
+                                        let c = self.cond_of(&v);
+                                        out.push((p, Out::V(q(c))));
+                                    }
+                                    o => out.push((p, o)),
+                                }
+                            }
+                        }
+                    }
+                    out
+                }
+                _ => self.with_vals(p, &[&b.left, &b.right], |s, p, vs| {
+                    let r = s.binop(&b.op, vs[0].clone(), vs[1].clone());
+                    vec![(p, Out::V(r))]
+                }),
+            },
+            Expr::Block(b) => self.ev_block(p, &b.block),
+            Expr::If(i) => {
+                let mut out = vec![];
+                let branches: Vec<(Path, bool, Vec<(String, Val)>)> = match &*i.cond {
+                    Expr::Let(l) => {
+                        let mut v = vec![];
+                        for (p, o) in self.ev(p, &l.expr) {
+                            match o {
+                                Out::V(x) => {
+                                    let x = self.rv(&p, x);
+                                    for (p, m) in self.pmatch(p, &l.pat, &x) {
+                                        match m {
+                                            Some(bs) => v.push((p, true, bs)),
+                                            None => v.push((p, false, vec![])),
+                                        }
+                                    }
+                                }
+                                o => out.push((p, o)),
+                            }
+                        }
+                        v
+                    }
+                    c => {
+                        let mut v = vec![];
+                        for (p, o) in self.ev(p, c) {
+                            match o {
+                                Out::V(x) => {
+                                    let x = self.rv(&p, x);
+                                    let c = self.cond_of(&x);
+                                    let (t, f) = self.fork(p, &c);
+                                    if let Some(t) = t {
+                                        v.push((t, true, vec![]));
+                                    }
+                                    if let Some(f) = f {
+                                        v.push((f, false, vec![]));
+                                    }
+                                }
+                                o => out.push((p, o)),
+                            }
+                        }
+                        v
+                    }
+                };
+                for (mut p, taken, bs) in branches {
+                    if taken {
+                        p.locals.push(bs);
+                        let mut r = self.ev_block(p, &i.then_branch);
+                        for (p, _) in r.iter_mut() {
+                            p.locals.pop();
+                        }
+                        out.extend(r);
+                    } else if let Some((_, eb)) = &i.else_branch {
+                        out.extend(self.ev(p, eb));
+                    } else {
+                        out.push((p, Out::V(Val::Unit)));
+                    }
+                }
+                self.merge(out)
+            }
+            Expr::Match(m) => {
+                let mut out = vec![];
+                for (p, o) in self.ev(p, &m.expr) {
+                    let v = match o {
+                        Out::V(v) => self.rv(&p, v),
+                        o => {
+                            out.push((p, o));
+                            continue;
+                        }
+                    };
+                    let mut pending = vec![p];
+                    for arm in &m.arms {
+                        let mut next = vec![];
+                        for p in pending {
+                            for (p, mm) in self.pmatch(p, &arm.pat, &v) {
+                                let Some(bs) = mm else {
+                                    next.push(p);
+                                    continue;
+                                };
+                                let mut p = p;
+                                p.locals.push(bs);
+                                let mut r = if let Some((_, g)) = &arm.guard {
+                                    let gv = self.ev1(&mut p, g);
+                                    let c = self.cond_of(&gv);
+                                    let (t, f) = self.fork(p, &c);
+                                    if let Some(mut f) = f {
+                                        f.locals.pop();
+                                        next.push(f);
+                                    }
+                                    match t {
+                                        Some(t) => self.ev(t, &arm.body),
+                                        None => vec![],
+                                    }
+                                } else {
+                                    self.ev(p, &arm.body)
+                                };
+                                for (p, _) in r.iter_mut() {
+                                    p.locals.pop();
+                                }
+                                out.extend(r);
+                            }
+                        }
+                        pending = next;
+                    }
+                }
+                self.merge(out)
+            }
+            Expr::Return(r) => match &r.expr {
+                None => vec![(p, Out::Ret(Val::Unit))],
+                Some(x) => self.with_vals(p, &[x], |_, p, vs| vec![(p, Out::Ret(vs[0].clone()))]),
+            },
+            Expr::Break(_) => vec![(p, Out::Brk)],
+            Expr::Continue(_) => vec![(p, Out::Cont)],
+            Expr::ForLoop(f) => self.ev_for(p, f),
+            Expr::Macro(m) => self.ev_macro(p, &m.mac),
+            Expr::Try(t) => {
+                let mut out = vec![];
+                for (p, o) in self.ev(p, &t.expr) {
+                    let v = match o {
+                        Out::V(v) => self.rv(&p, v),
+                        o => {
+                            out.push((p, o));
+                            continue;
+                        }
+                    };
+                    let ok = match &v {
+                        Val::Variant(c, _) if c == "Some" || c == "None" => "Some",
+                        Val::Q(_, Some(t)) if t == "Option" => "Some",
+                        _ => "Ok",
+                    };
+                    for (p, pl, matched) in self.ctor_test(p, &v, ok) {
+                        if matched {
+                            out.push((p, Out::V(pl)));
+                        } else if ok == "Some" {
+                            out.push((p, Out::Ret(Val::Variant("None".into(), None))));
+                        } else {
+                            let err = match &v {
+                                Val::Variant(_, Some(e)) => (**e).clone(),
+                                Val::Q(e, _) => q(format!("{e}.tag")),
+                                _ => Val::Opaque,
+                            };
+                            out.push((p, Out::Ret(Val::Variant("Err".into(), Some(Box::new(err))))));
+                        }
+                    }
+                }
+                out
+            }
+            Expr::Assign(a) => {
+                let mut out = vec![];
+                if let Expr::Path(lp) = &*a.left {
+                    let n = lp.path.get_ident().unwrap().to_string();
+                    return self.with_vals(p, &[&a.right], |_, mut p, vs| {
+                        p.assign(&n, vs[0].clone());
+                        vec![(p, Out::V(Val::Unit))]
+                    });
+                }
+                let (base, member) = match &*a.left {
+                    Expr::Field(f) => (&*f.base, Some(&f.member)),
+                    Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => (&*u.expr, None),
+                    l => self.fail(format!("assignment to {}", quote::quote!(#l))),
+                };
+                for (p, r) in self.ev_all(p, &[base, &a.right]) {
+                    let vs = match r {
+                        Ok(vs) => vs,
+                        Err(o) => {
+                            out.push((p, o));
+                            continue;
+                        }
+                    };
+                    let place = match member {
+                        Some(m) => self.field(vs[0].clone(), m),
+                        None => vs[0].clone(),
+                    };
+                    let mut p = p;
+                    match place {
+                        Val::Opaque => {}
+                        Val::Var(vp) if Self::plain(&vp.ty) => {
+                            let v = self
+                                .to_q(&vs[1], None)
+                                .unwrap_or_else(|| self.fail("store of opaque value"));
+                            self.write_var(&mut p, &vp, v);
+                        }
+                        pl => self.fail(format!("assignment to {pl:?}")),
+                    }
+                    out.push((p, Out::V(Val::Unit)));
+                }
+                out
+            }
+            Expr::Closure(c) => vec![(p, Out::V(Val::Closure(Box::new(c.clone()))))],
+            Expr::Struct(s) => self.ev_struct(p, s),
+            Expr::Call(c) => self.ev_call(p, c),
+            Expr::MethodCall(mc) => self.ev_method(p, mc),
+            Expr::Let(_) => self.fail("let expression outside of if"),
+            _ => self.fail(format!("unsupported expression: {}", quote::quote!(#e))),
+        }
+    }
+
+    fn lit(&self, l: &Lit) -> Val {
+        match l {
+            Lit::Int(i) => q(i.base10_digits().to_string()),
+            Lit::Bool(b) => q(b.value.to_string()),
+            Lit::Str(s) => Val::Str(s.value()),
+            _ => self.fail("unsupported literal"),
+        }
+    }
+
+    fn field(&mut self, base: Val, m: &Member) -> Val {
+        let name = match m {
+            Member::Named(i) => i.to_string(),
+            Member::Unnamed(i) => {
+                return match base {
+                    Val::Tuple(vs) => vs[i.index as usize].clone(),
+                    Val::Opaque => Val::Opaque,
+                    _ => self.fail("tuple field on non-tuple"),
+                }
+            }
+        };
+        match base {
+            Val::Opaque => Val::Opaque,
+            Val::Obj(ty) => {
+                let sd = self.m.structs.get(&ty).unwrap_or_else(|| self.fail(format!("no struct {ty}")));
+                let f = sd
+                    .fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .unwrap_or_else(|| self.fail(format!("no field {ty}.{name}")));
+                if f.qa.has("skip") {
+                    return Val::Opaque;
+                }
+                if f.qa.has("var") {
+                    return Val::Var(VarPlace { name: format!("{ty}_{name}"), idx: vec![], ty: tyname(&f.ty) });
+                }
+                if let Some(imp) = f.qa.kv.get("dyn_impl") {
+                    return Val::Obj(imp.clone());
+                }
+                let ft = tyname(&f.ty);
+                if self.m.is_state(&ft) {
+                    Val::Obj(ft)
+                } else {
+                    Val::Opaque
+                }
+            }
+            Val::Rec(_, fs) => fs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or(Val::Opaque),
+            Val::Q(e, ty) => {
+                let fty = ty.as_ref().and_then(|t| self.m.structs.get(t)).map(|sd| {
+                    sd.fields.iter().find(|f| f.name == name).map(|f| (f.qa.has("skip"), tyname(&f.ty)))
+                });
+                match fty {
+                    Some(Some((true, _))) => Val::Opaque,
+                    Some(Some((false, t))) => Val::Q(format!("{e}.{name}"), Some(t)),
+                    _ => Val::Q(format!("{e}.{name}"), None),
+                }
+            }
+            v => self.fail(format!("field {name} of {v:?}")),
+        }
+    }
+
+    fn ev_struct(&mut self, p: Path, s: &syn::ExprStruct) -> Res {
+        let segs = self.path_segs(&s.path);
+        let ty = segs.last().unwrap().clone();
+        let Some(sd) = self.m.structs.get(&ty) else { self.fail(format!("struct literal of {ty}")) };
+        let kept: Vec<String> =
+            sd.fields.iter().filter(|f| !f.qa.has("skip")).map(|f| f.name.clone()).collect();
+        let mut names = vec![];
+        let mut exprs: Vec<Expr> = vec![];
+        for fv in &s.fields {
+            let Member::Named(n) = &fv.member else { self.fail("tuple struct literal") };
+            let n = n.to_string();
+            if kept.contains(&n) {
+                names.push(n);
+                exprs.push(fv.expr.clone());
+            }
+        }
+        if let Some(r) = &s.rest {
+            exprs.push((**r).clone());
+        }
+        let refs: Vec<&Expr> = exprs.iter().collect();
+        let has_rest = s.rest.is_some();
+        self.with_vals(p, &refs, |sx, p, vs| {
+            let mut fields = vec![];
+            for k in &kept {
+                if let Some(i) = names.iter().position(|n| n == k) {
+                    fields.push((k.clone(), vs[i].clone()));
+                } else if has_rest {
+                    let base = vs.last().unwrap().clone();
+                    let f = sx.field(base, &Member::Named(syn::Ident::new(k, proc_macro2::Span::call_site())));
+                    fields.push((k.clone(), f));
+                } else {
+                    sx.fail(format!("missing field {k}"));
+                }
+            }
+            vec![(p, Out::V(Val::Rec(ty.clone(), fields)))]
+        })
+    }
+
+    fn ev_call(&mut self, p: Path, c: &syn::ExprCall) -> Res {
+        let Expr::Path(fp) = &*c.func else { self.fail("call of non-path") };
+        let segs = self.path_segs(&fp.path);
+        let args: Vec<&Expr> = c.args.iter().collect();
+        let joined = segs.join("::");
+        match joined.as_str() {
+            "Some" | "Ok" | "Err" => {
+                let ctor = joined.clone();
+                return self.with_vals(p, &args, move |_, p, vs| {
+                    vec![(p, Out::V(Val::Variant(ctor.clone(), Some(Box::new(vs[0].clone())))))]
+                });
+            }
+            "NonZeroUsize::new" => {
+                return self.with_vals(p, &args, |_, p, vs| {
+                    vec![(p, Out::V(Val::Variant("Some".into(), Some(Box::new(vs[0].clone())))))]
+                })
+            }
+            "drop" => return vec![(p, Out::V(Val::Unit))],
+            _ => {}
+        }
+        if segs.len() == 2 && self.m.enums.contains_key(&segs[0]) {
+            let ctor = format!("{}_{}", segs[0], segs[1]);
+            return self.with_vals(p, &args, move |_, p, vs| {
+                let pl = if vs.is_empty() { None } else { Some(Box::new(vs[0].clone())) };
+                vec![(p, Out::V(Val::Variant(ctor.clone(), pl)))]
+            });
+        }
+        if segs.len() != 2 {
+            self.fail(format!("call of {joined}"));
+        }
+        let (ty, name) = (segs[0].clone(), segs[1].clone());
+        self.call_fn(p, &ty, &name, None, &args)
+    }
+
+    fn call_fn(&mut self, p: Path, ty: &str, name: &str, recv: Option<Val>, args: &[&Expr]) -> Res {
+        let m = self.m;
+        let Some(f) = m.find_fn(ty, name) else { self.fail(format!("no fn {ty}::{name}")) };
+        let Some(qa) = &f.qa else {
+            self.fail(format!("call of {ty}::{name} ({}:{}), which has no #[quint] attribute", f.file, f.line))
+        };
+        if qa.has("opaque") {
+            return vec![(p, Out::V(Val::Opaque))];
+        }
+        let self_ty = f.self_ty.clone();
+        let sig = f.sig.clone();
+        let block = f.block.clone();
+        self.with_vals(p, args, move |s, p, vs| s.inline(p, &self_ty, &sig, &block, recv.clone(), vs))
+    }
+
+    fn inline(&mut self, p: Path, self_ty: &str, sig: &Signature, block: &Block, recv: Option<Val>, vs: Vec<Val>) -> Res {
+        let saved = p.locals.clone();
+        let mut p = p;
+        let mut scope = vec![];
+        let mut ai = 0;
+        for a in &sig.inputs {
+            match a {
+                FnArg::Receiver(_) => scope.push(("self".to_string(), recv.clone().expect("receiver"))),
+                FnArg::Typed(t) => {
+                    let Pat::Ident(pi) = &*t.pat else { self.fail("pattern parameter") };
+                    let mut v = vs[ai].clone();
+                    if let Val::Q(e, None) = v {
+                        v = Val::Q(e, Some(tyname(&t.ty)));
+                    }
+                    scope.push((pi.ident.to_string(), v));
+                    ai += 1;
+                }
+            }
+        }
+        p.locals = vec![scope];
+        self.self_ty.push(self_ty.to_string());
+        let ret_ty = match &sig.output {
+            syn::ReturnType::Type(_, t) => Some(tyname(t)),
+            _ => None,
+        };
+        let r = self.ev_block(p, block);
+        self.self_ty.pop();
+        let out: Res = r
+            .into_iter()
+            .map(|(mut p, o)| {
+                p.locals = saved.clone();
+                let mut v = match o {
+                    Out::V(v) | Out::Ret(v) => v,
+                    _ => self.fail("break outside of loop"),
+                };
+                if let (Val::Q(e, None), Some(t)) = (&v, &ret_ty) {
+                    v = Val::Q(e.clone(), Some(t.clone()));
+                }
+                (p, Out::V(v))
+            })
+            .collect();
+        self.merge(out)
+    }
+
+    fn ev_method(&mut self, p: Path, mc: &syn::ExprMethodCall) -> Res {
+        let m = mc.method.to_string();
+        let mut out = vec![];
+        for (p, o) in self.ev(p, &mc.receiver) {
+            let recv = match o {
+                Out::V(v) => v,
+                o => {
+                    out.push((p, o));
+                    continue;
+                }
+            };
+            out.extend(self.method_on(p, recv, &m, mc));
+        }
+        out
+    }
+
+    fn method_on(&mut self, p: Path, recv: Val, m: &str, mc: &syn::ExprMethodCall) -> Res {
+        let args: Vec<&Expr> = mc.args.iter().collect();
+        let recv = match recv {
+            Val::Var(vp) if Self::plain(&vp.ty) => self.rv(&p, Val::Var(vp)),
+            v => v,
+        };
+        match &recv {
+            Val::Opaque => vec![(p, Out::V(Val::Opaque))],
+            Val::Obj(ty) => {
+                if matches!(m, "read" | "write" | "lock") && args.is_empty() {
+                    return vec![(p, Out::V(recv.clone()))];
+                }
+                let ty = ty.clone();
+                self.call_fn(p, &ty, m, Some(recv.clone()), &args)
+            }
+            Val::Var(vp) if vp.ty == "TursoRwLock" => {
+                let vp = vp.clone();
+                let m = m.to_string();
+                self.with_vals(p, &args, move |s, mut p, vs| {
+                    let cur = s.read_var(&p, &vp);
+                    let cur = s.hoist(cur);
+                    let r = match m.as_str() {
+                        "read" | "write" | "upgrade" => {
+                            let r = format!("Lock_{m}_ok({cur})");
+                            s.write_var(&mut p, &vp, format!("Lock_{m}({cur})"));
+                            q(r)
+                        }
+                        "unlock" => {
+                            s.assert(&p, format!("Lock_unlock_ok({cur})"));
+                            s.write_var(&mut p, &vp, format!("Lock_unlock({cur})"));
+                            Val::Unit
+                        }
+                        "downgrade" => {
+                            s.write_var(&mut p, &vp, format!("Lock_downgrade({cur})"));
+                            Val::Unit
+                        }
+                        "set_value_exclusive" => {
+                            let v = s.to_q(&vs[0], None).unwrap();
+                            s.assert(&p, format!("{cur}.writer"));
+                            s.write_var(&mut p, &vp, format!("{cur}.with(\"value\", {v})"));
+                            Val::Unit
+                        }
+                        "get_value" => q(format!("{cur}.value")),
+                        "is_write_locked" => q(format!("{cur}.writer")),
+                        _ => s.fail(format!("TursoRwLock::{m}")),
+                    };
+                    vec![(p, Out::V(r))]
+                })
+            }
+            Val::Var(vp) => {
+                let vp = vp.clone();
+                let m = m.to_string();
+                self.with_vals(p, &args, move |s, mut p, vs| {
+                    let cur = s.read_var(&p, &vp);
+                    let base_ty = vp.ty.trim_start_matches("Atomic").to_lowercase();
+                    let r = match m.as_str() {
+                        "load" => Val::Q(cur, Some(base_ty)),
+                        "store" => {
+                            let v = s.to_q(&vs[0], None).unwrap_or_else(|| s.fail("store of opaque value"));
+                            s.write_var(&mut p, &vp, v);
+                            Val::Unit
+                        }
+                        "fetch_add" => {
+                            let cur = s.hoist(cur);
+                            let v = s.to_q(&vs[0], None).unwrap();
+                            s.write_var(&mut p, &vp, format!("{cur} + {v}"));
+                            q(cur)
+                        }
+                        "compare_exchange" => {
+                            let cur = s.hoist(cur);
+                            let a = s.to_q(&vs[0], None).unwrap();
+                            let b = s.to_q(&vs[1], None).unwrap();
+                            let ok = s.hoist(format!("{cur} == {a}"));
+                            s.write_var(&mut p, &vp, format!("if ({ok}) {b} else {cur}"));
+                            Val::Q(
+                                s.hoist(format!("if ({ok}) {{ tag: \"Ok\", v: {cur} }} else {{ tag: \"Err\", v: {cur} }}")),
+                                Some("Result".into()),
+                            )
+                        }
+                        _ => s.fail(format!("atomic method {m}")),
+                    };
+                    vec![(p, Out::V(r))]
+                })
+            }
+            Val::Range(a, b, incl) => {
+                if m != "contains" {
+                    self.fail(format!("Range::{m}"));
+                }
+                let (a, b, incl) = ((**a).clone(), (**b).clone(), *incl);
+                self.with_vals(p, &args, move |s, p, vs| {
+                    let x = s.to_q(&vs[0], None).unwrap();
+                    let a = s.to_q(&a, None).unwrap();
+                    let b = s.to_q(&b, None).unwrap();
+                    let op = if incl { "<=" } else { "<" };
+                    vec![(p, Out::V(q(format!("({a} <= {x} and {x} {op} {b})"))))]
+                })
+            }
+            _ => {
+                let m = m.to_string();
+                let recv2 = recv.clone();
+                self.with_vals(p, &args, move |s, p, vs| s.value_method(p, recv2.clone(), &m, vs))
+            }
+        }
+    }
+
+    fn value_method(&mut self, p: Path, recv: Val, m: &str, vs: Vec<Val>) -> Res {
+        if matches!(m, "clone" | "into" | "as_ref" | "as_mut") {
+            return vec![(p, Out::V(recv))];
+        }
+        let tyn = match &recv {
+            Val::Q(_, Some(t)) | Val::Rec(t, _) => Some(t.clone()),
+            Val::Variant(c, _) => self.m.enums.keys().find(|e| c.starts_with(&format!("{e}_"))).cloned(),
+            _ => None,
+        };
+        if let Some(t) = tyn {
+            let m2 = self.m;
+            if let Some(f) = m2.find_fn(&t, m) {
+                let Some(qa) = &f.qa else {
+                    self.fail(format!("call of {t}::{m}, which has no #[quint] attribute"))
+                };
+                if qa.has("opaque") {
+                    return vec![(p, Out::V(Val::Opaque))];
+                }
+                return self.inline(p, &f.self_ty, &f.sig, &f.block, Some(recv.clone()), vs);
+            }
+        }
+        let v = |x: Val| vec![(p.clone(), Out::V(x))];
+        if let Val::Q(e, ty) = &recv {
+            let ty = ty.clone();
+            let a = vs.first().and_then(|x| self.to_q(x, None));
+            let r = match m {
+                "min" => Val::Q(format!("min({e}, {})", a.unwrap()), ty),
+                "max" => Val::Q(format!("max({e}, {})", a.unwrap()), ty),
+                "saturating_sub" => Val::Q(format!("satsub({e}, {})", a.unwrap()), ty),
+                "wrapping_add" => Val::Q(format!("({e} + {})", a.unwrap()), ty),
+                "eq" => q(format!("({e} == {})", a.unwrap())),
+                "is_some" | "is_ok" => q(format!("({e}.tag == \"{}\")", if m == "is_ok" { "Ok" } else { "Some" })),
+                "is_none" => q(format!("({e}.tag == \"None\")")),
+                "is_err" => q(format!("({e}.tag != \"Ok\")")),
+                "unwrap_or" => q(format!("(if ({e}.tag == \"Some\" or {e}.tag == \"Ok\") {e}.v else {})", a.unwrap())),
+                "unwrap" | "expect" => {
+                    self.assert(&p, format!("({e}.tag == \"Some\" or {e}.tag == \"Ok\")"));
+                    q(format!("{e}.v"))
+                }
+                "expect_err" => {
+                    self.assert(&p, format!("({e}.tag != \"Ok\")"));
+                    q(format!("{e}.tag"))
+                }
+                _ => self.fail(format!("method {m} on {e}")),
+            };
+            return v(r);
+        }
+        if let Val::Variant(c, pl) = &recv {
+            let is_some = c == "Some" || c == "Ok";
+            let r = match m {
+                "is_some" => q((c == "Some").to_string()),
+                "is_none" => q((c == "None").to_string()),
+                "is_ok" => q((c == "Ok").to_string()),
+                "is_err" => q((c == "Err").to_string()),
+                "unwrap_or" => {
+                    if is_some {
+                        *pl.clone().unwrap()
+                    } else {
+                        vs[0].clone()
+                    }
+                }
+                "unwrap" | "expect" => {
+                    if !is_some {
+                        self.assert(&p, "false".into());
+                        Val::Opaque
+                    } else {
+                        *pl.clone().unwrap()
+                    }
+                }
+                "expect_err" => {
+                    if c != "Err" {
+                        self.assert(&p, "false".into());
+                        Val::Opaque
+                    } else {
+                        *pl.clone().unwrap()
+                    }
+                }
+                "map" => {
+                    if !is_some {
+                        recv.clone()
+                    } else {
+                        let Val::Closure(cl) = &vs[0] else { self.fail("map without closure") };
+                        let Pat::Ident(pi) = &cl.inputs[0] else { self.fail("closure pattern") };
+                        let mut np = p.clone();
+                        np.locals.push(vec![(pi.ident.to_string(), *pl.clone().unwrap())]);
+                        let body = (*cl.body).clone();
+                        let r = self.ev1(&mut np, &body);
+                        Val::Variant(c.clone(), Some(Box::new(r)))
+                    }
+                }
+                _ => self.fail(format!("method {m} on variant {c}")),
+            };
+            return v(r);
+        }
+        self.fail(format!("method {m} on {recv:?}"))
+    }
+
+    /// Test whether `v` is built by constructor `ctor`. Returns (path, payload, matched) triples.
+    fn ctor_test(&mut self, p: Path, v: &Val, ctor: &str) -> Vec<(Path, Val, bool)> {
+        match v {
+            Val::Variant(c, pl) => {
+                let pl = pl.as_deref().cloned().unwrap_or(Val::Unit);
+                vec![(p, pl, c == ctor)]
+            }
+            Val::Q(e, _) => {
+                let (cond, pl) = match ctor {
+                    "Some" | "Ok" | "None" => (format!("({e}.tag == \"{ctor}\")"), q(format!("{e}.v"))),
+                    "Err" => (format!("({e}.tag != \"Ok\")"), q(format!("{e}.tag"))),
+                    _ => {
+                        let (en, vn) = self
+                            .m
+                            .enums
+                            .iter()
+                            .find_map(|(en, vs)| {
+                                vs.iter().find(|(vn, _)| format!("{en}_{vn}") == ctor).map(|(vn, pt)| (en.clone(), (vn.clone(), pt.clone())))
+                            })
+                            .unwrap_or_else(|| self.fail(format!("unknown constructor {ctor}")));
+                        let pl = match &vn.1 {
+                            Some(t) => Val::Q(format!("{en}_{}_0({e})", vn.0), Some(tyname(t))),
+                            None => Val::Unit,
+                        };
+                        (format!("{en}_is_{}({e})", vn.0), pl)
+                    }
+                };
+                let (t, f) = self.fork(p, &cond);
+                let mut out = vec![];
+                if let Some(t) = t {
+                    out.push((t, pl, true));
+                }
+                if let Some(f) = f {
+                    out.push((f, Val::Opaque, false));
+                }
+                out
+            }
+            Val::Opaque => {
+                let c = self.nondet();
+                let (t, f) = self.fork(p, &c);
+                vec![(t.unwrap(), Val::Opaque, true), (f.unwrap(), Val::Opaque, false)]
+            }
+            _ => self.fail(format!("constructor test {ctor} on {v:?}")),
+        }
+    }
+
+    fn eq_test(&mut self, p: Path, v: &Val, k: &Val) -> Vec<(Path, Option<Vec<(String, Val)>>)> {
+        if let (Val::Str(a), Val::Str(b)) = (v, k) {
+            return vec![(p, if a == b { Some(vec![]) } else { None })];
+        }
+        let c = self.binop(&BinOp::Eq(Default::default()), v.clone(), k.clone());
+        let c = self.cond_of(&c);
+        let (t, f) = self.fork(p, &c);
+        let mut out = vec![];
+        if let Some(t) = t {
+            out.push((t, Some(vec![])));
+        }
+        if let Some(f) = f {
+            out.push((f, None));
+        }
+        out
+    }
+
+    fn pat_ctor(&self, path: &syn::Path) -> String {
+        let segs = self.path_segs(path);
+        if segs.len() == 1 {
+            return segs[0].clone();
+        }
+        let ty = &segs[segs.len() - 2];
+        format!("{ty}_{}", segs[segs.len() - 1])
+    }
+
+    /// Match `v` against `pat`. Returns each resulting path with its bindings, or None if the
+    /// pattern does not match on that path.
+    fn pmatch(&mut self, p: Path, pat: &Pat, v: &Val) -> Vec<(Path, Option<Vec<(String, Val)>>)> {
+        match pat {
+            Pat::Wild(_) => vec![(p, Some(vec![]))],
+            Pat::Paren(x) => self.pmatch(p, &x.pat, v),
+            Pat::Reference(x) => self.pmatch(p, &x.pat, v),
+            Pat::Type(x) => self.pmatch(p, &x.pat, v),
+            Pat::Ident(pi) => {
+                let n = pi.ident.to_string();
+                if n == "None" {
+                    return self.pmatch_ctor(p, v, "None", None);
+                }
+                if p.lookup(&n).is_none() {
+                    if let Some(k) = self.const_val(&n) {
+                        return self.eq_test(p, v, &k);
+                    }
+                }
+                vec![(p, Some(vec![(n, v.clone())]))]
+            }
+            Pat::Lit(l) => {
+                let k = self.lit(&l.lit);
+                self.eq_test(p, v, &k)
+            }
+            Pat::Or(o) => {
+                let mut out = vec![];
+                let mut pending = vec![p];
+                for case in &o.cases {
+                    let mut next = vec![];
+                    for p in pending {
+                        for (p, m) in self.pmatch(p, case, v) {
+                            match m {
+                                Some(bs) => out.push((p, Some(bs))),
+                                None => next.push(p),
+                            }
+                        }
+                    }
+                    pending = next;
+                }
+                out.extend(pending.into_iter().map(|p| (p, None)));
+                out
+            }
+            Pat::Path(pp) => {
+                let ctor = self.pat_ctor(&pp.path);
+                let segs = self.path_segs(&pp.path);
+                let is_enum = segs.len() == 2 && self.m.enums.contains_key(&segs[0]);
+                if is_enum || ctor == "None" {
+                    return self.pmatch_ctor(p, v, &ctor, None);
+                }
+                let k = self.path_val(&p, &pp.path);
+                self.eq_test(p, v, &k)
+            }
+            Pat::Struct(ps) => {
+                let ctor = self.pat_ctor(&ps.path);
+                self.pmatch_ctor(p, v, &ctor, None)
+            }
+            Pat::TupleStruct(ts) => {
+                let ctor = self.pat_ctor(&ts.path);
+                let sub = ts.elems.first().cloned();
+                self.pmatch_ctor(p, v, &ctor, sub.as_ref())
+            }
+            Pat::Tuple(t) => {
+                let Val::Tuple(vs) = v else {
+                    if t.elems.is_empty() {
+                        return vec![(p, Some(vec![]))];
+                    }
+                    self.fail(format!("tuple pattern on {v:?}"))
+                };
+                let mut states = vec![(p, Some(vec![]))];
+                for (sp, sv) in t.elems.iter().zip(vs) {
+                    let mut next = vec![];
+                    for (p, acc) in states {
+                        let Some(acc) = acc else {
+                            next.push((p, None));
+                            continue;
+                        };
+                        for (p, m) in self.pmatch(p, sp, sv) {
+                            next.push((p, m.map(|bs| [acc.clone(), bs].concat())));
+                        }
+                    }
+                    states = next;
+                }
+                states
+            }
+            _ => self.fail(format!("unsupported pattern {}", quote::quote!(#pat))),
+        }
+    }
+
+    fn pmatch_ctor(&mut self, p: Path, v: &Val, ctor: &str, sub: Option<&Pat>) -> Vec<(Path, Option<Vec<(String, Val)>>)> {
+        let mut out = vec![];
+        for (p, pl, matched) in self.ctor_test(p, v, ctor) {
+            if !matched {
+                out.push((p, None));
+                continue;
+            }
+            match sub {
+                None => out.push((p, Some(vec![]))),
+                Some(sp) => out.extend(self.pmatch(p, sp, &pl)),
+            }
+        }
+        out
+    }
+
+    fn loop_items(&mut self, p: &mut Path, e: &Expr) -> Vec<Val> {
+        match e {
+            Expr::Reference(r) => self.loop_items(p, &r.expr),
+            Expr::Paren(r) => self.loop_items(p, &r.expr),
+            Expr::MethodCall(mc) => {
+                let m = mc.method.to_string();
+                let items = self.loop_items(p, &mc.receiver);
+                match m.as_str() {
+                    "iter" => items,
+                    "enumerate" => items.into_iter().enumerate().map(|(i, v)| Val::Tuple(vec![q(i.to_string()), v])).collect(),
+                    "skip" => {
+                        let k = self.ev1(p, &mc.args[0]);
+                        let k = int_lit(&k).unwrap_or_else(|| self.fail("skip by non-constant")) as usize;
+                        items.into_iter().skip(k).collect()
+                    }
+                    _ => self.fail(format!("loop over .{m}()")),
+                }
+            }
+            Expr::Index(ix) => {
+                let base = self.ev1(p, &ix.expr);
+                let Expr::Range(r) = &*ix.index else { self.fail("loop over indexed element") };
+                let start = match &r.start {
+                    Some(s) => {
+                        let s = self.ev1(p, s);
+                        int_lit(&s).unwrap() as usize
+                    }
+                    None => 0,
+                };
+                self.array_items(base).into_iter().skip(start).collect()
+            }
+            Expr::Range(r) => {
+                let a = self.ev1(p, r.start.as_ref().unwrap());
+                let b = self.ev1(p, r.end.as_ref().unwrap());
+                let (a, b) = (int_lit(&a).unwrap(), int_lit(&b).unwrap());
+                let b = if matches!(r.limits, RangeLimits::Closed(_)) { b + 1 } else { b };
+                (a..b).map(|i| q(i.to_string())).collect()
+            }
+            _ => {
+                let v = self.ev1(p, e);
+                self.array_items(v)
+            }
+        }
+    }
+
+    fn array_items(&mut self, v: Val) -> Vec<Val> {
+        let Val::Var(vp) = v else { self.fail(format!("loop over {v:?}")) };
+        let len = array_len(&self.vars[&vp.name].rust_ty).unwrap_or_else(|| self.fail("array length"));
+        let ety = vp.ty.trim_start_matches('[').trim_end_matches(']').to_string();
+        (0..len)
+            .map(|i| {
+                let mut e = vp.clone();
+                e.idx.push(i.to_string());
+                e.ty = ety.clone();
+                Val::Var(e)
+            })
+            .collect()
+    }
+
+    fn ev_for(&mut self, p: Path, f: &syn::ExprForLoop) -> Res {
+        let mut p = p;
+        let items = self.loop_items(&mut p, &f.expr);
+        let mut active = vec![p];
+        let mut done: Res = vec![];
+        for it in items {
+            let mut next: Res = vec![];
+            for p in active {
+                for (p, m) in self.pmatch(p, &f.pat, &it) {
+                    let Some(bs) = m else { self.fail("refutable loop pattern") };
+                    let mut p = p;
+                    p.locals.push(bs);
+                    for (mut p, o) in self.ev_block(p, &f.body) {
+                        p.locals.pop();
+                        match o {
+                            Out::V(_) | Out::Cont => next.push((p, Out::V(Val::Unit))),
+                            Out::Brk => done.push((p, Out::V(Val::Unit))),
+                            o => done.push((p, o)),
+                        }
+                    }
+                }
+            }
+            let merged = self.merge(next);
+            active = merged.into_iter().map(|(p, _)| p).collect();
+        }
+        done.extend(active.into_iter().map(|p| (p, Out::V(Val::Unit))));
+        self.merge(done)
+    }
+}
+
+struct Action {
+    text: String,
+}
+
+fn quint_param_ty(m: &Model, t: &Type) -> Option<String> {
+    m.qty(t)
+}
+
+fn gen_action(m: &Model, vars: &BTreeMap<String, VarInfo>, ret_vars: &mut Vec<(String, String, String, bool)>, f: &FnDef, name: &str) -> Action {
+    let qa = f.qa.clone().unwrap();
+    let ty = f.self_ty.clone();
+    let per_conn = m.structs.get(&ty).is_some_and(|s| s.qa.has("per_conn"));
+    let aname = format!("{ty}_{name}");
+    let mut ex = Ex {
+        m,
+        vars,
+        binds: vec![],
+        nondets: vec![],
+        asserts: vec![],
+        tmp: 0,
+        self_ty: vec![ty.clone()],
+        ctx: aname.clone(),
+    };
+    let mut params = vec![];
+    if per_conn {
+        params.push("c: str".to_string());
+    }
+    let mut p = Path { conds: vec![], st: BTreeMap::new(), locals: vec![vec![]] };
+    let mut scope = vec![];
+    for a in &f.sig.inputs {
+        match a {
+            FnArg::Receiver(_) => scope.push(("self".to_string(), Val::Obj(ty.clone()))),
+            FnArg::Typed(t) => {
+                let Pat::Ident(pi) = &*t.pat else { panic!("pattern parameter") };
+                let pn = pi.ident.to_string();
+                let v = if let Some(rx) = qa.args.get(&pn) {
+                    let e: Expr = syn::parse_str(rx).expect("args expression");
+                    ex.ev1(&mut p, &e)
+                } else if let Some(set) = qa.nondet.get(&pn) {
+                    let n = format!("nd_{pn}");
+                    ex.nondets.push(format!("nondet {n} = oneOf({set})"));
+                    Val::Q(n, Some(tyname(&t.ty)))
+                } else if let Some(qt) = quint_param_ty(m, &t.ty) {
+                    params.push(format!("p_{pn}: {qt}"));
+                    Val::Q(format!("p_{pn}"), Some(tyname(&t.ty)))
+                } else {
+                    Val::Opaque
+                };
+                scope.push((pn, v));
+            }
+        }
+    }
+    p.locals = vec![scope];
+    let res = ex.ev_block(p, &f.block);
+    let res: Res = res
+        .into_iter()
+        .map(|(p, o)| match o {
+            Out::V(v) | Out::Ret(v) => (p, Out::V(v)),
+            _ => panic!("{aname}: break outside of loop"),
+        })
+        .collect();
+    let mut res = ex.merge(res);
+    if res.len() != 1 {
+        panic!("{aname}: {} paths could not be merged", res.len());
+    }
+    let (fp, fo) = res.pop().unwrap();
+    let mut assigns = vec![];
+    let mut ok = String::from("WalGen_ok");
+    for a in &ex.asserts {
+        ok = format!("{ok} and {a}");
+    }
+    assigns.push(format!("WalGen_ok' = ({ok})"));
+    for (vn, vi) in vars {
+        let v = match fp.st.get(vn) {
+            Some(e) if vi.per_conn => format!("{vn}.set(c, {e})"),
+            Some(e) => e.clone(),
+            None => vn.clone(),
+        };
+        assigns.push(format!("{vn}' = {v}"));
+    }
+    if qa.has("ret") {
+        let syn::ReturnType::Type(_, rt) = &f.sig.output else { panic!("{aname}: ret without type") };
+        let qt = m.qty(rt).unwrap_or_else(|| panic!("{aname}: return type"));
+        let Out::V(rv) = fo else { unreachable!() };
+        let rq = ex.to_q(&rv, None).unwrap_or_else(|| panic!("{aname}: return value {rv:?}"));
+        ret_vars.push((format!("{aname}_ret"), qt, m.default_q(rt), per_conn));
+        let rn = format!("{aname}_ret");
+        assigns.push(if per_conn { format!("{rn}' = {rn}.set(c, {rq})") } else { format!("{rn}' = {rq}") });
+    }
+    let mut text = String::new();
+    let _ = writeln!(text, "  // from {}:{} ({}::{})", f.file, f.line, ty, name);
+    let _ = writeln!(text, "  action {aname}({}): bool = {{", params.join(", "));
+    for n in &ex.nondets {
+        let _ = writeln!(text, "    {n}");
+    }
+    for b in &ex.binds {
+        let _ = writeln!(text, "    {b}");
+    }
+    let _ = writeln!(text, "    all {{");
+    for a in &assigns {
+        let _ = writeln!(text, "      {a},");
+    }
+    let _ = writeln!(text, "      {aname}_UNCHANGED_RET,");
+    let _ = writeln!(text, "    }}");
+    let _ = writeln!(text, "  }}");
+    Action { text }
+}
+
+fn main() {
+    let mut files = vec![];
+    let mut conns = 2usize;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
+        if a == "--conns" {
+            conns = it.next().expect("--conns N").parse().expect("number");
+        } else {
+            files.push(a);
+        }
+    }
+    let mut m = Model::default();
+    for f in &files {
+        m.load(f);
+    }
+    // State variables.
+    let mut vars = BTreeMap::new();
+    for sn in &m.struct_order {
+        let sd = &m.structs[sn];
+        if !sd.qa.has("state") {
+            continue;
+        }
+        for f in &sd.fields {
+            if !f.qa.has("var") {
+                continue;
+            }
+            let qty = m.qty(&f.ty).unwrap_or_else(|| panic!("{sn}.{}: no Quint type", f.name));
+            vars.insert(
+                format!("{sn}_{}", f.name),
+                VarInfo { qty, rust_ty: f.ty.clone(), per_conn: sd.qa.has("per_conn"), init: f.qa.kv.get("init").cloned() },
+            );
+        }
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "// GENERATED by tools/quint-extract from {}. Do not edit.", files.join(", "));
+    let _ = writeln!(out, "// Regenerate: cargo run -p quint-extract -- {} > model/wal_gen.qnt", files.join(" "));
+    let _ = writeln!(out, "module wal_gen {{");
+    let _ = writeln!(out, "  import wal_prelude.* from \"./wal_prelude\"\n");
+    let cs: Vec<String> = (0..conns).map(|i| format!("\"c{i}\"")).collect();
+    let _ = writeln!(out, "  pure val CONNS = Set({})\n", cs.join(", "));
+    for en in &m.enum_order {
+        let vs = &m.enums[en];
+        let alts: Vec<String> = vs
+            .iter()
+            .map(|(v, p)| match p {
+                Some(t) => format!("{en}_{v}({})", m.qty(t).unwrap_or_else(|| panic!("{en}::{v} payload"))),
+                None => format!("{en}_{v}"),
+            })
+            .collect();
+        let _ = writeln!(out, "  type {en} = {}", alts.join(" | "));
+        for (v, p) in vs {
+            let pat = if p.is_some() { format!("{en}_{v}(_)") } else { format!("{en}_{v}") };
+            let _ = writeln!(out, "  pure def {en}_is_{v}(e: {en}): bool = match e {{ | {pat} => true | _ => false }}");
+            if let Some(t) = p {
+                let d = m.default_q(t);
+                let _ = writeln!(out, "  pure def {en}_{v}_0(e: {en}): {} = match e {{ | {en}_{v}(x) => x | _ => {d} }}", m.qty(t).unwrap());
+            }
+        }
+    }
+    for sn in &m.struct_order {
+        let sd = &m.structs[sn];
+        if !sd.qa.has("record") {
+            continue;
+        }
+        let fs: Vec<String> = sd
+            .fields
+            .iter()
+            .filter(|f| !f.qa.has("skip"))
+            .map(|f| format!("{}: {}", f.name, m.qty(&f.ty).unwrap_or_else(|| panic!("{sn}.{} type", f.name))))
+            .collect();
+        let _ = writeln!(out, "  // from {}:{}", sd.file, sd.line);
+        let _ = writeln!(out, "  type {sn} = {{ {} }}", fs.join(", "));
+    }
+    let _ = writeln!(out);
+    // Actions.
+    let mut names: Vec<(String, String)> = m
+        .fns
+        .iter()
+        .filter(|(_, f)| f.qa.as_ref().is_some_and(|q| q.has("action")))
+        .map(|(k, _)| k.clone())
+        .collect();
+    names.sort_by_key(|k| m.fns[k].line);
+    let mut ret_vars = vec![];
+    let mut actions = vec![];
+    for k in &names {
+        actions.push((format!("{}_{}", k.0, k.1), gen_action(&m, &vars, &mut ret_vars, &m.fns[k], &k.1)));
+    }
+    let _ = writeln!(out, "  var WalGen_ok: bool");
+    for (vn, vi) in &vars {
+        let t = if vi.per_conn { format!("str -> {}", vi.qty) } else { vi.qty.clone() };
+        let _ = writeln!(out, "  var {vn}: {t}");
+    }
+    for (rn, qt, _, pc) in &ret_vars {
+        let t = if *pc { format!("str -> {qt}") } else { qt.clone() };
+        let _ = writeln!(out, "  var {rn}: {t}");
+    }
+    let _ = writeln!(out);
+    let mut ex = Ex { m: &m, vars: &vars, binds: vec![], nondets: vec![], asserts: vec![], tmp: 0, self_ty: vec![], ctx: "init".into() };
+    let _ = writeln!(out, "  action WalGen_init: bool = all {{");
+    let _ = writeln!(out, "    WalGen_ok' = true,");
+    for (vn, vi) in &vars {
+        let v = match (&vi.init, vi.qty.as_str()) {
+            (Some(init), qt) if qt.starts_with("int -> TursoRwLock") => {
+                let e: Expr = syn::parse_str(init).expect("init");
+                let Expr::Array(a) = e else { panic!("{vn}: init of a lock array must be an array of values") };
+                let mut p = Path { conds: vec![], st: BTreeMap::new(), locals: vec![vec![]] };
+                let items: Vec<String> = a
+                    .elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        let v = ex.ev1(&mut p, x);
+                        format!("{i} -> {{ readers: 0, writer: false, value: {} }}", ex.to_q(&v, None).unwrap())
+                    })
+                    .collect();
+                format!("Map({})", items.join(", "))
+            }
+            (Some(init), _) => {
+                let e: Expr = syn::parse_str(init).expect("init");
+                let mut p = Path { conds: vec![], st: BTreeMap::new(), locals: vec![vec![]] };
+                let v = ex.ev1(&mut p, &e);
+                ex.to_q(&v, None).unwrap()
+            }
+            (None, "TursoRwLock") => "LOCK_FREE".into(),
+            (None, _) => m.default_q(&vi.rust_ty),
+        };
+        let v = if vi.per_conn { format!("CONNS.mapBy(_ => {v})") } else { v };
+        let _ = writeln!(out, "    {vn}' = {v},");
+    }
+    for (rn, _, d, pc) in &ret_vars {
+        let v = if *pc { format!("CONNS.mapBy(_ => {d})") } else { d.clone() };
+        let _ = writeln!(out, "    {rn}' = {v},");
+    }
+    let _ = writeln!(out, "  }}\n");
+    let _ = writeln!(out, "  action WalGen_unchanged: bool = all {{");
+    let _ = writeln!(out, "    WalGen_ok' = WalGen_ok,");
+    for vn in vars.keys() {
+        let _ = writeln!(out, "    {vn}' = {vn},");
+    }
+    for (rn, ..) in &ret_vars {
+        let _ = writeln!(out, "    {rn}' = {rn},");
+    }
+    let _ = writeln!(out, "  }}\n");
+    for (an, a) in actions {
+        let mut keep = vec![];
+        for (rn, ..) in &ret_vars {
+            if *rn != format!("{an}_ret") {
+                keep.push(format!("{rn}' = {rn}"));
+            }
+        }
+        let keep = if keep.is_empty() { "true".to_string() } else { keep.join(",\n      ") };
+        let _ = writeln!(out, "{}", a.text.replace(&format!("{an}_UNCHANGED_RET"), &keep));
+    }
+    let _ = writeln!(out, "}}");
+    print!("{out}");
+}
