@@ -22,4 +22,14 @@ module wal_scenarios {
     }
   }
   val WitRestartAck = WalHeader_checkpoint_seq > 0 and gh.acked.size() > 0
+  // A DB fsync error left pages only in the cache, and the new WAL generation is durable.
+  val WitDbLostNewGen = fs.dlost.size() > 0 and fs.hd > 0 and fs.hd == WalHeader_checkpoint_seq
+  val WitDbLost = fs.dlost.size() > 0
+  val NotDbLostNewGen = not(WitDbLostNewGen)
+  // This step finds an AckedSurvivesCrash violation: RESTART calls restart_log before the DB
+  // fsync, the DB fsync fails, cleanup_after_checkpoint_failure releases the guard, the next
+  // writer writes the new WAL header, and a crash keeps that header. The old frames are then
+  // invalid and the DB never got the backfilled pages.
+  action step_restart_db_sync_err_crash =
+    if (WitDbLostNewGen and not(gh.lost_acked)) Env_crash else step_restart_db_sync_err
 }
