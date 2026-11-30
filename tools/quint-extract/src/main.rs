@@ -777,6 +777,14 @@ impl<'a> Ex<'a> {
         let cs: Vec<String> = cs.into_iter().map(|c| self.hoist(c)).collect();
         let mut np = g[0].0.clone();
         np.conds.truncate(k);
+        // The group may not cover every path that leaves the common prefix (for example,
+        // the paths that took a `break`). Keep the disjunction, so that the merged path stays
+        // disjoint from the paths outside the group.
+        let complementary = cs.len() == 2 && (cs[1] == not(&cs[0]) || cs[0] == not(&cs[1]));
+        if !complementary && !cs.iter().any(|c| c == "true") {
+            let d = self.hoist(format!("or {{ {} }}", cs.join(", ")));
+            np.conds.push(d);
+        }
         let keys: BTreeSet<String> = g.iter().flat_map(|(p, _)| p.st.keys().cloned()).collect();
         for key in keys {
             let vs: Vec<Val> = g
