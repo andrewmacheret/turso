@@ -280,7 +280,8 @@ module wal_env {
   // Recovery rebuilds the shared WAL state from the valid prefix (build_shared_wal; the
   // reset values below are not checked line by line).
   action Env_crash: bool = {
-    val wdirty = fs.wc.keys().exclude(fs.lost)
+    // Only frames whose cache differs from the durable copy can still change on disk.
+    val wdirty = fs.wc.keys().filter(f => not(fs.wd.keys().contains(f)) or fs.wd.get(f) != fs.wc.get(f)).exclude(fs.lost)
     nondet keep = wdirty.powerset().oneOf()
     nondet torn = keep.powerset().oneOf()
     nondet hd2 = Set(fs.hd, fs.hc).oneOf()
