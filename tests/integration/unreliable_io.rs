@@ -27,15 +27,23 @@
 //! file's bytes to disk and open with the regular platform IO.
 //! [`UnreliableIo::crash_now_and_recover`] does this for the strictest outcome.
 //!
-//! Other kinds of storage misbehavior tests need — injected write or fsync
-//! errors, reordered writeback — belong in this module too.
+//! - Power loss at an arbitrary point: [`UnreliableIo::crash_image`] keeps
+//!   the durable bytes plus each unsynced write that the caller selects.
+//!
+//! [`UnreliableIo::fail_next_sync`] injects an fsync error with the Linux
+//! "fsyncgate" behavior: the failed fsync marks the dirty pages clean, so the
+//! page-cache view keeps the writes but they never reach stable storage, and a
+//! later fsync does not save them.
+//!
+//! Other kinds of storage misbehavior tests need — injected write errors,
+//! reordered writeback — belong in this module too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use turso_core::{
-    io::FileSyncType, Buffer, Clock, Completion, ConnectOpts, Connection, Database, File,
-    MonotonicInstant, OpenFlags, PlatformIO, SessionRole, WallClockInstant, IO,
+    io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
+    Database, File, MonotonicInstant, OpenFlags, PlatformIO, SessionRole, WallClockInstant, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -94,6 +102,8 @@ struct UnreliableIoState {
     /// simulated power-loss point.
     armed_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
+    /// Files whose next fsync fails.
+    failing_sync: Mutex<HashSet<String>>,
 }
 
 impl UnreliableIoState {
@@ -151,6 +161,7 @@ impl UnreliableIo {
                 files: Mutex::new(HashMap::new()),
                 armed_path: Mutex::new(None),
                 snapshot: Mutex::new(None),
+                failing_sync: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -208,13 +219,41 @@ impl UnreliableIo {
     /// Simulate power loss right now: return, for each file, only the bytes
     /// that were fsync-acknowledged. Every unsynced write is lost.
     pub fn durable_files(&self) -> HashMap<String, Vec<u8>> {
+        self.crash_image(|_, _| false)
+    }
+
+    /// Simulate power loss right now: return, for each file, the durable
+    /// bytes plus the unsynced operations for which `keep(path, index)` is
+    /// true. `index` counts the unsynced operations of that file in
+    /// submission order.
+    pub fn crash_image(&self, keep: impl Fn(&str, usize) -> bool) -> HashMap<String, Vec<u8>> {
         self.state
             .files
             .lock()
             .unwrap()
             .iter()
-            .map(|(path, shadow)| (path.clone(), shadow.lock().unwrap().durable.clone()))
+            .map(|(path, shadow)| {
+                let shadow = shadow.lock().unwrap();
+                let mut image = shadow.durable.clone();
+                for (i, op) in shadow.unsynced.iter().enumerate() {
+                    if keep(path, i) {
+                        op.apply(&mut image);
+                    }
+                }
+                (path.clone(), image)
+            })
             .collect()
+    }
+
+    /// Make the next fsync of `path` fail. The failed fsync drops the
+    /// unsynced writes of `path` from the durable path (fsyncgate), but reads
+    /// still see them.
+    pub fn fail_next_sync(&self, path: &str) {
+        self.state
+            .failing_sync
+            .lock()
+            .unwrap()
+            .insert(path.to_string());
     }
 
     /// True when `path` has writes not yet covered by a successful fsync.
@@ -349,6 +388,11 @@ impl File for UnreliableFile {
     }
 
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
+        if self.state.failing_sync.lock().unwrap().remove(&self.path) {
+            self.shadow.lock().unwrap().unsynced.clear();
+            c.error(CompletionError::IOError(std::io::ErrorKind::Other, "sync"));
+            return Ok(c);
+        }
         // Simulated power loss: crash while the armed file's fsync is in
         // flight, i.e. after its writes were submitted but before any of them
         // were made durable.
@@ -378,5 +422,105 @@ impl File for UnreliableFile {
 
     fn size(&self) -> turso_core::Result<u64> {
         self.inner.size()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(file: &Arc<dyn File>, io: &UnreliableIo, pos: u64, data: &[u8]) {
+        let c = file
+            .pwrite(
+                pos,
+                Arc::new(Buffer::new(data.to_vec())),
+                Completion::new_write(|_| {}),
+            )
+            .unwrap();
+        io.wait_for_completion(c).unwrap();
+    }
+
+    fn sync(file: &Arc<dyn File>, io: &UnreliableIo) -> turso_core::Result<()> {
+        let c = file
+            .sync(Completion::new_sync(|_| {}), FileSyncType::Fsync)
+            .unwrap();
+        io.wait_for_completion(c)
+    }
+
+    fn read(file: &Arc<dyn File>, io: &UnreliableIo, len: usize) -> Vec<u8> {
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let out2 = out.clone();
+        let c = file
+            .pread(
+                0,
+                Completion::new_read(Arc::new(Buffer::new_temporary(len)), move |res| {
+                    if let Ok((buf, n)) = res {
+                        *out2.lock().unwrap() = buf.as_slice()[..n as usize].to_vec();
+                    }
+                    None
+                }),
+            )
+            .unwrap();
+        io.wait_for_completion(c).unwrap();
+        let bytes = out.lock().unwrap().clone();
+        bytes
+    }
+
+    fn open(io: &UnreliableIo, path: &str) -> Arc<dyn File> {
+        io.open_file(path, OpenFlags::Create, false).unwrap()
+    }
+
+    #[test]
+    fn sync_makes_writes_durable() {
+        let io = UnreliableIo::new();
+        let f = open(&io, "a");
+        write(&f, &io, 0, b"ab");
+        assert_eq!(io.durable_files()["a"], b"");
+        sync(&f, &io).unwrap();
+        assert_eq!(io.durable_files()["a"], b"ab");
+    }
+
+    #[test]
+    fn failed_sync_drops_dirty_writes_but_reads_see_them() {
+        let io = UnreliableIo::new();
+        let f = open(&io, "a");
+        write(&f, &io, 0, b"ab");
+        sync(&f, &io).unwrap();
+        write(&f, &io, 0, b"xy");
+        io.fail_next_sync("a");
+        assert!(sync(&f, &io).is_err());
+        assert_eq!(read(&f, &io, 2), b"xy");
+        assert!(!io.has_unsynced_writes("a"));
+        // A later successful fsync does not make the dropped write durable.
+        sync(&f, &io).unwrap();
+        assert_eq!(io.durable_files()["a"], b"ab");
+    }
+
+    #[test]
+    fn failed_sync_affects_only_the_target_file() {
+        let io = UnreliableIo::new();
+        let a = open(&io, "a");
+        let b = open(&io, "b");
+        write(&a, &io, 0, b"a");
+        write(&b, &io, 0, b"b");
+        io.fail_next_sync("a");
+        assert!(sync(&b, &io).is_ok());
+        assert!(sync(&a, &io).is_err());
+        assert_eq!(io.durable_files()["a"], b"");
+        assert_eq!(io.durable_files()["b"], b"b");
+    }
+
+    #[test]
+    fn crash_image_keeps_selected_unsynced_writes() {
+        let io = UnreliableIo::new();
+        let f = open(&io, "a");
+        write(&f, &io, 0, b"aa");
+        sync(&f, &io).unwrap();
+        write(&f, &io, 0, b"x");
+        write(&f, &io, 1, b"y");
+        assert_eq!(io.crash_image(|_, i| i == 1)["a"], b"ay");
+        assert_eq!(io.crash_image(|_, i| i == 0)["a"], b"xa");
+        assert_eq!(io.crash_image(|_, _| true)["a"], b"xy");
+        assert_eq!(io.durable_files()["a"], b"aa");
     }
 }
