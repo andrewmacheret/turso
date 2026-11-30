@@ -958,7 +958,7 @@ impl<'a> Ex<'a> {
         }
         let ty = &segs[segs.len() - 2];
         let last = &segs[segs.len() - 1];
-        if self.m.enums.contains_key(ty) {
+        if self.m.enums.get(ty).is_some_and(|vs| vs.iter().any(|(vn, _)| vn == last)) {
             return Val::Variant(format!("{ty}_{last}"), None);
         }
         if let Some(v) = self.const_val(&format!("{ty}::{last}")) {
@@ -1021,6 +1021,9 @@ impl<'a> Ex<'a> {
                     continue;
                 }
                 next.extend(self.ev_stmt(p, s, last));
+            }
+            if std::env::var("QX_DEBUG").is_ok_and(|d| d == self.ctx) {
+                eprintln!("stmt {} -> {} paths", quote::quote!(#s), next.len());
             }
             cur = self.merge(next);
         }
@@ -1344,6 +1347,11 @@ impl<'a> Ex<'a> {
                         }
                         pending = next;
                     }
+                    // A constant value that matches no arm means that the extractor built
+                    // a wrong value: Rust matches are exhaustive.
+                    if matches!(v, Val::Variant(..)) && !pending.is_empty() {
+                        self.fail(format!("no match arm for {v:?}"));
+                    }
                 }
                 self.merge(out)
             }
@@ -1559,7 +1567,9 @@ impl<'a> Ex<'a> {
             "drop" => return vec![(p, Out::V(Val::Unit))],
             _ => {}
         }
-        if segs.len() == 2 && self.m.enums.contains_key(&segs[0]) {
+        let is_variant = segs.len() == 2
+            && self.m.enums.get(&segs[0]).is_some_and(|vs| vs.iter().any(|(vn, _)| *vn == segs[1]));
+        if is_variant {
             let ctor = format!("{}_{}", segs[0], segs[1]);
             return self.with_vals(p, &args, move |_, p, vs| {
                 let pl = if vs.is_empty() { None } else { Some(Box::new(vs[0].clone())) };
@@ -2174,6 +2184,12 @@ fn gen_action(m: &Model, vars: &BTreeMap<String, VarInfo>, ret_vars: &mut Vec<(S
             _ => panic!("{aname}: break outside of loop"),
         })
         .collect();
+    if std::env::var("QX_DEBUG").is_ok_and(|d| d == aname) {
+        for (p, o) in &res {
+            eprintln!("path conds={:?} st={:?} out={:?}", p.conds, p.st, o);
+        }
+        eprintln!("binds={:#?}", ex.binds);
+    }
     let mut res = ex.merge(res);
     if res.len() != 1 {
         panic!("{aname}: {} paths could not be merged", res.len());
