@@ -44,6 +44,7 @@
 #![allow(clippy::arc_with_non_send_sync)]
 
 use crate::types::IOResultOr;
+use turso_macros::quint;
 use crate::{
     io_yield_one, turso_assert, turso_assert_eq, turso_assert_greater_than,
     types::{IOCompletions, IOResult},
@@ -411,6 +412,7 @@ pub const WAL_MAGIC_BE: u32 = 0x377f0683;
 /// The Write-Ahead Log (WAL) header.
 /// The first 32 bytes of a WAL file comprise the WAL header.
 /// The WAL header is divided into the following fields stored in big-endian order.
+#[quint(state)]
 #[derive(Debug, Clone, Copy)]
 #[repr(C)] // This helps with encoding because rust does not respect the order in structs, so in
            // this case we want to keep the order
@@ -426,6 +428,7 @@ pub struct WalHeader {
     pub page_size: u32,
 
     /// Checkpoint sequence number. Increases with each checkpoint
+    #[quint(var)]
     pub checkpoint_seq: u32,
 
     /// Random value used for the first salt in checksum calculations

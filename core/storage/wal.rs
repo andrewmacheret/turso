@@ -5,6 +5,7 @@ use crate::sync::Mutex;
 use crate::sync::OnceLock;
 use crate::types::IOResultOr;
 use crate::{turso_assert, turso_assert_greater_than, turso_debug_assert};
+use turso_macros::quint;
 use branches::mark_unlikely;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::array;
@@ -155,6 +156,7 @@ impl WalAutoActions {
     }
 }
 
+#[quint(sum)]
 #[derive(Debug, Copy, Clone, PartialEq, EnumString)]
 #[strum(ascii_case_insensitive)]
 pub enum CheckpointMode {
@@ -189,10 +191,12 @@ impl CheckpointMode {
 }
 
 /// Immutable view of the WAL metadata a connection snapshots from shared state.
+#[quint(record)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalSnapshot {
     max_frame: u64,
     nbackfills: u64,
+    #[quint(skip)]
     last_checksum: (u32, u32),
     checkpoint_seq: u32,
     transaction_count: u64,
@@ -200,12 +204,14 @@ struct WalSnapshot {
 
 impl WalSnapshot {
     /// First frame that is still visible in the WAL after checkpoint backfill.
+    #[quint(inline)]
     const fn min_frame(self) -> u64 {
         self.nbackfills + 1
     }
 }
 
 /// Which read-mark, if any, currently protects this connection's snapshot.
+#[quint(sum)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReadGuardKind {
     None,
@@ -215,6 +221,7 @@ enum ReadGuardKind {
 
 impl ReadGuardKind {
     /// Convert the lock index stored on `WalFile` into a semantic guard kind.
+    #[quint(inline)]
     const fn from_lock_index(lock_index: usize) -> Self {
         match lock_index {
             NO_LOCK_HELD => Self::None,
@@ -224,6 +231,7 @@ impl ReadGuardKind {
     }
 
     /// Convert the semantic guard kind back into the legacy lock index representation.
+    #[quint(inline)]
     fn lock_index(self) -> usize {
         match self {
             Self::None => NO_LOCK_HELD,
@@ -234,6 +242,7 @@ impl ReadGuardKind {
 }
 
 /// Connection-local WAL state derived from a shared snapshot plus a held read guard.
+#[quint(record)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalConnectionState {
     snapshot: WalSnapshot,
@@ -242,6 +251,7 @@ struct WalConnectionState {
 
 impl WalConnectionState {
     /// Build a new connection-local WAL state bundle.
+    #[quint(inline)]
     const fn new(snapshot: WalSnapshot, read_guard: ReadGuardKind) -> Self {
         Self {
             snapshot,
@@ -473,13 +483,16 @@ pub struct PreparedFrames {
 }
 
 /// Metadata published by the coordination backend once a WAL commit becomes visible.
+#[quint(record)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct WalCommitState {
     max_frame: u64,
+    #[quint(skip)]
     last_checksum: (u32, u32),
     transaction_count: u64,
 }
 
+#[quint(sum)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CoordinationCheckpointGuardKind {
     Read0,
@@ -492,6 +505,7 @@ trait WalCoordination: Debug + Send + Sync {
     fn load_snapshot(&self) -> WalSnapshot;
 
     /// Ensure any process-local fallback cache is complete for `snapshot`.
+    #[quint(inline)]
     fn ensure_local_frame_cache_covers(
         &self,
         _io: &Arc<dyn IO>,
@@ -869,6 +883,7 @@ pub trait Wal: Debug + Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
 }
 
+#[quint(state)]
 #[derive(Debug)]
 struct InProcessWalCoordination {
     shared: Arc<RwLock<WalFileShared>>,
@@ -885,18 +900,22 @@ impl InProcessWalCoordination {
         self.shared.read().runtime.read_locks[slot].read()
     }
 
+    #[quint(inline)]
     fn try_read_mark_exclusive(&self, slot: usize) -> bool {
         self.shared.read().runtime.read_locks[slot].write()
     }
 
+    #[quint(inline)]
     fn unlock_read_mark(&self, slot: usize) {
         self.shared.read().runtime.read_locks[slot].unlock();
     }
 
+    #[quint(inline)]
     fn read_mark_value(&self, slot: usize) -> u32 {
         self.shared.read().runtime.read_locks[slot].get_value()
     }
 
+    #[quint(inline)]
     fn snapshot_of(shared: &WalFileShared) -> WalSnapshot {
         let checkpoint_seq = shared.metadata.wal_header.lock().checkpoint_seq;
         WalSnapshot {
@@ -924,40 +943,49 @@ impl InProcessWalCoordination {
         min
     }
 
+    #[quint(inline)]
     fn set_read_mark_value_exclusive(&self, slot: usize, value: u32) {
         self.shared.read().runtime.read_locks[slot].set_value_exclusive(value);
     }
 
+    #[quint(inline)]
     fn try_upgrade_read_mark(&self, slot: usize) -> bool {
         self.shared.read().runtime.read_locks[slot].upgrade()
     }
 
+    #[quint(inline)]
     fn downgrade_read_mark(&self, slot: usize) {
         self.shared.read().runtime.read_locks[slot].downgrade();
     }
 
+    #[quint(inline)]
     fn try_write_lock(&self) -> bool {
         self.shared.read().runtime.write_lock.write()
     }
 
+    #[quint(inline)]
     fn unlock_write_lock(&self) {
         self.shared.read().runtime.write_lock.unlock();
     }
 
+    #[quint(inline)]
     fn try_checkpoint_lock(&self) -> bool {
         self.shared.read().runtime.checkpoint_lock.write()
     }
 
+    #[quint(inline)]
     fn unlock_checkpoint_lock(&self) {
         self.shared.read().runtime.checkpoint_lock.unlock();
     }
 }
 
 impl WalCoordination for InProcessWalCoordination {
+    #[quint(inline)]
     fn load_snapshot(&self) -> WalSnapshot {
         Self::snapshot_of(&self.shared.read())
     }
 
+    #[quint(inline)]
     fn publish_commit(&self, commit: WalCommitState) {
         let mut shared = self.shared.write();
         shared
@@ -971,6 +999,7 @@ impl WalCoordination for InProcessWalCoordination {
             .store(commit.transaction_count, Ordering::Release);
     }
 
+    #[quint(inline)]
     fn publish_backfill(&self, max_frame: u64) {
         self.shared
             .write()
@@ -1025,6 +1054,7 @@ impl WalCoordination for InProcessWalCoordination {
         self.shared.read().runtime.epoch.load(Ordering::Acquire)
     }
 
+    #[quint(opaque)]
     fn bump_checkpoint_epoch(&self) -> u32 {
         self.shared
             .read()
@@ -1033,6 +1063,7 @@ impl WalCoordination for InProcessWalCoordination {
             .fetch_add(1, Ordering::Release)
     }
 
+    #[quint(inline)]
     fn try_begin_read_tx(&self, snapshot: WalSnapshot) -> Option<ReadGuardKind> {
         turso_assert!(
             snapshot.max_frame <= u32::MAX as u64,
@@ -1108,6 +1139,7 @@ impl WalCoordination for InProcessWalCoordination {
         ))
     }
 
+    #[quint(inline)]
     fn end_read_tx(&self, guard: ReadGuardKind) {
         match guard {
             ReadGuardKind::None => {}
@@ -1116,14 +1148,17 @@ impl WalCoordination for InProcessWalCoordination {
         }
     }
 
+    #[quint(inline)]
     fn try_begin_write_tx(&self) -> bool {
         self.try_write_lock()
     }
 
+    #[quint(inline)]
     fn end_write_tx(&self) {
         self.unlock_write_lock();
     }
 
+    #[quint(action, ret)]
     fn acquire_checkpoint_guard(
         &self,
         mode: CheckpointMode,
@@ -1189,6 +1224,7 @@ impl WalCoordination for InProcessWalCoordination {
         Ok(CoordinationCheckpointGuardKind::Writer)
     }
 
+    #[quint(action)]
     fn release_checkpoint_guard(&self, guard: CoordinationCheckpointGuardKind) {
         match guard {
             CoordinationCheckpointGuardKind::Writer => {
@@ -1203,6 +1239,7 @@ impl WalCoordination for InProcessWalCoordination {
         }
     }
 
+    #[quint(inline)]
     fn determine_max_safe_checkpoint_frame(&self, max_frame: u64) -> u64 {
         turso_assert!(
             max_frame <= u32::MAX as u64,
@@ -1233,6 +1270,7 @@ impl WalCoordination for InProcessWalCoordination {
         self.min_pinned_read_frame_inner()
     }
 
+    #[quint(inline)]
     fn begin_restart(&self, io: &dyn IO) -> Result<WalSnapshot> {
         for idx in 1..5 {
             if !self.try_read_mark_exclusive(idx) {
@@ -1255,12 +1293,14 @@ impl WalCoordination for InProcessWalCoordination {
         })
     }
 
+    #[quint(action)]
     fn end_restart(&self) {
         for idx in 1..5 {
             self.unlock_read_mark(idx);
         }
     }
 
+    #[quint(inline)]
     fn try_restart_log_for_write(&self, io: &dyn IO) -> Result<Option<WalSnapshot>> {
         if !self.try_upgrade_read_mark(0) {
             return Ok(None);
@@ -1353,6 +1393,7 @@ impl WalCoordination for InProcessWalCoordination {
             .store(true, Ordering::Release);
     }
 
+    #[quint(opaque)]
     fn cache_frame(&self, page_id: u64, frame_id: u64) {
         let shared = self.shared.read();
         let mut frame_cache = shared.runtime.frame_cache.lock();
@@ -1393,6 +1434,7 @@ impl WalCoordination for InProcessWalCoordination {
             .store(frame_id, Ordering::Release);
     }
 
+    #[quint(opaque)]
     fn rollback_cache(&self, max_frame: u64) {
         let shared = self.shared.read();
         let mut frame_cache = shared.runtime.frame_cache.lock();
@@ -2842,27 +2884,35 @@ impl fmt::Debug for OngoingCheckpoint {
     }
 }
 
+#[quint(state, per_conn)]
 pub struct WalFile {
     io: Arc<dyn IO>,
     buffer_pool: Arc<BufferPool>,
+    #[quint(dyn_impl = "InProcessWalCoordination")]
     coordination: Arc<dyn WalCoordination>,
 
     syncing: Arc<AtomicBool>,
+    #[quint(var)]
     write_lock_held: AtomicBool,
 
     ongoing_checkpoint: RwLock<OngoingCheckpoint>,
     /// This is the index to the read_lock in WalFileShared that we are holding. This lock contains
     /// the max frame for this connection.
+    #[quint(var, init = "NO_LOCK_HELD")]
     max_frame_read_lock_index: AtomicUsize,
     /// Max frame allowed to lookup range=(minframe..max_frame)
+    #[quint(var)]
     max_frame: AtomicU64,
     /// Start of range to look for frames range=(minframe..max_frame)
+    #[quint(var)]
     min_frame: AtomicU64,
     /// Check of last frame in WAL, this is a cumulative checksum over all frames in the WAL.
     /// Both halves packed into one word, high half first, so the connection
     /// reads and writes it without a lock.
     last_checksum: AtomicU64,
+    #[quint(var)]
     checkpoint_seq: AtomicU32,
+    #[quint(var)]
     transaction_count: AtomicU64,
 
     /// Manages locks needed for checkpointing
@@ -2880,6 +2930,7 @@ pub struct WalFile {
     /// successfully. A dirty WAL owes an fsync before a commit may be
     /// reported durable under synchronous=FULL.
     /// Shared with the fsync completion callback, hence the Arc.
+    #[quint(var)]
     dirty: Arc<AtomicBool>,
 }
 
@@ -2953,12 +3004,16 @@ impl fmt::Debug for WalFile {
 */
 
 /// Authoritative WAL metadata currently shared by all connections in a process.
+#[quint(state)]
 pub struct WalSharedMetadata {
     pub enabled: AtomicBool,
     pub wal_header: Arc<SpinLock<WalHeader>>,
     pub min_frame: AtomicU64,
+    #[quint(var)]
     pub max_frame: AtomicU64,
+    #[quint(var)]
     pub nbackfills: AtomicU64,
+    #[quint(var)]
     pub transaction_count: AtomicU64,
     pub last_checksum: (u32, u32), // Check of last frame in WAL, this is a cumulative checksum over all frames in the WAL
     pub loaded: AtomicBool,
@@ -2979,6 +3034,7 @@ pub struct CheckpointFrameCap {
 }
 
 /// Process-local coordination and caches layered around the shared WAL metadata.
+#[quint(state)]
 pub struct WalSharedRuntime {
     // Frame cache maps a Page to all the frames it has stored in WAL in ascending order.
     // This is to easily find the frame it must checkpoint each connection if a checkpoint is
@@ -3003,6 +3059,7 @@ pub struct WalSharedRuntime {
     /// from a partially checkpointed db file.
     /// Slots 1‑4 carry a frame‑number in value and may be shared by many readers. Slot 1 is the
     /// default read lock and is to contain the max_frame in WAL.
+    #[quint(var, init = "[0, 0, READMARK_NOT_USED, READMARK_NOT_USED, READMARK_NOT_USED]")]
     pub read_locks: [TursoRwLock; 5],
     /// Lock used by in-place VACUUM to keep new read/write transactions out
     /// while VACUUM is in progress.
@@ -3012,9 +3069,11 @@ pub struct WalSharedRuntime {
     pub vacuum_lock: TursoRwLock,
     /// There is only one write allowed in WAL mode. This lock takes care of ensuring there is only
     /// one used.
+    #[quint(var)]
     pub write_lock: TursoRwLock,
 
     /// Serialises checkpointer threads, only one checkpoint can be in flight at any time. Blocking and exclusive only
+    #[quint(var)]
     pub checkpoint_lock: TursoRwLock,
     /// Increments on each checkpoint, used to prevent stale cached pages being used for
     /// backfilling.
@@ -3067,6 +3126,7 @@ impl OpenSharedWal {
 }
 
 /// WalFileShared holds process-wide WAL metadata plus process-local coordination state.
+#[quint(state)]
 pub struct WalFileShared {
     pub metadata: WalSharedMetadata,
     pub runtime: WalSharedRuntime,
@@ -3134,6 +3194,7 @@ enum VacuumLockGuard {
 }
 
 impl VacuumLockGuard {
+    #[quint(opaque)]
     fn try_read(ptr: Arc<RwLock<WalFileShared>>) -> Option<Self> {
         let acquired = {
             let shared = ptr.read();
@@ -3244,6 +3305,7 @@ impl Drop for CheckpointLocks {
 }
 
 /// Result of try_begin_read_tx - either success or a retriable condition.
+#[quint(sum)]
 enum TryBeginReadResult {
     /// Successfully started read transaction, returns whether DB changed
     Ok(bool),
@@ -3333,21 +3395,25 @@ impl WalFile {
     }
 
     /// Load the authoritative WAL snapshot through the coordination backend.
+    #[quint(inline)]
     fn load_coordination_snapshot(&self) -> WalSnapshot {
         self.coordination.load_snapshot()
     }
 
+    #[quint(opaque)]
     fn last_checksum(&self) -> (u32, u32) {
         let packed = self.last_checksum.load(Ordering::Acquire);
         ((packed >> 32) as u32, packed as u32)
     }
 
+    #[quint(opaque)]
     fn set_last_checksum(&self, checksum: (u32, u32)) {
         self.last_checksum
             .store(pack_checksum(checksum), Ordering::Release);
     }
 
     /// Reconstruct the connection-local WAL state stored on this `WalFile`.
+    #[quint(inline)]
     fn connection_state(&self) -> WalConnectionState {
         WalConnectionState::new(
             WalSnapshot {
@@ -3362,6 +3428,7 @@ impl WalFile {
     }
 
     /// Persist a connection-local WAL snapshot bundle back into the legacy fields on `WalFile`.
+    #[quint(inline)]
     fn install_connection_state(&self, state: WalConnectionState) {
         self.max_frame
             .store(state.snapshot.max_frame, Ordering::Release);
@@ -3377,10 +3444,12 @@ impl WalFile {
     }
 
     /// Compare a freshly loaded shared snapshot against the connection's current snapshot.
+    #[quint(inline)]
     fn db_changed_against(&self, snapshot: WalSnapshot, local_state: WalConnectionState) -> bool {
         snapshot != local_state.snapshot
     }
 
+    #[quint(opaque)]
     fn has_vacuum_read_lock_guard(&self) -> bool {
         self.vacuum_lock_guard
             .read()
@@ -3398,12 +3467,14 @@ impl WalFile {
     // - In-place VACUUM installs a write guard and takes the WAL write lock in
     //   `begin_vacuum_blocking_tx`. `end_write_tx` releases the WAL write lock, and
     //   `release_vacuum_lock` releases the write guard.
+    #[quint(opaque)]
     fn install_vacuum_lock_guard(&self, guard: VacuumLockGuard) {
         let mut slot = self.vacuum_lock_guard.write();
         turso_assert!(slot.is_none(), "VACUUM lock guard is already installed");
         *slot = Some(guard);
     }
 
+    #[quint(opaque)]
     fn release_vacuum_read_lock_guard(&self) {
         let guard = {
             let mut slot = self.vacuum_lock_guard.write();
@@ -3432,6 +3503,7 @@ impl WalFile {
 
     /// Try to begin a read transaction. Returns Retry for transient conditions
     /// that should be retried immediately, Ok for success.
+    #[quint(action, ret)]
     fn try_begin_read_tx(&self) -> TryBeginReadResult {
         turso_assert!(
             self.max_frame_read_lock_index
@@ -3562,6 +3634,7 @@ impl Wal for WalFile {
     /// End a read transaction.
     #[inline(always)]
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
+    #[quint(action)]
     fn end_read_tx(&self) {
         let slot = self.max_frame_read_lock_index.load(Ordering::Acquire);
         if slot != NO_LOCK_HELD {
@@ -3583,6 +3656,7 @@ impl Wal for WalFile {
 
     /// Begin a write transaction
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[quint(action, ret)]
     fn begin_write_tx(&self, allowed_auto_actions: WalAutoActions) -> Result<()> {
         tracing::debug!("begin_write_tx");
         let begin_write_result: Result<()> = {
@@ -3664,6 +3738,7 @@ impl Wal for WalFile {
 
     /// End a write transaction
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[quint(action)]
     fn end_write_tx(&self) {
         turso_assert!(
             self.write_lock_held
@@ -3680,6 +3755,7 @@ impl Wal for WalFile {
     }
 
     /// Returns true if this WAL instance currently holds the write lock.
+    #[quint(inline)]
     fn holds_write_lock(&self) -> bool {
         self.write_lock_held.load(Ordering::Acquire)
     }
@@ -4232,6 +4308,7 @@ impl Wal for WalFile {
         )
     }
 
+    #[quint(action)]
     fn publish_backfill(&self, max_frame: u64) {
         let snapshot = self.load_coordination_snapshot();
         turso_assert!(
@@ -4315,6 +4392,7 @@ impl Wal for WalFile {
     }
     #[instrument(skip_all, level = Level::DEBUG)]
 
+    #[quint(action, args(rollback_to = "None"))]
     fn rollback(&self, rollback_to: Option<RollbackTo>) {
         let is_savepoint = rollback_to.is_some();
         let snapshot = self.load_coordination_snapshot();
@@ -4452,6 +4530,7 @@ impl Wal for WalFile {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[quint(action, ret)]
     fn finish_append_frames_commit(&self) -> Result<()> {
         let max_frame = self.max_frame.load(Ordering::Acquire);
         let last_checksum = self.last_checksum();
@@ -4992,11 +5071,13 @@ impl WalFile {
         WAL_HEADER_SIZE as u64 + page_offset
     }
 
+    #[quint(opaque)]
     fn increment_checkpoint_epoch(&self) {
         let prev = self.coordination.bump_checkpoint_epoch();
         tracing::debug!("increment checkpoint epoch: prev={}", prev);
     }
 
+    #[quint(action)]
     fn complete_append_frame(&self, page_id: u64, frame_id: u64, checksums: (u32, u32)) {
         self.dirty.store(true, Ordering::Release);
         self.set_last_checksum(checksums);
@@ -5005,6 +5086,7 @@ impl WalFile {
     }
 
     /// Reset connection-private WAL state.
+    #[quint(opaque)]
     fn reset_internal_states(&self) {
         self.ongoing_checkpoint.write().reset();
         self.syncing.store(false, Ordering::Release);
@@ -5385,6 +5467,7 @@ impl WalFile {
     ///
     /// We never modify slot values while a reader holds that slot's lock.
     /// TOOD: implement proper BUSY handling behavior
+    #[quint(action, ret)]
     fn determine_max_safe_checkpoint_frame(&self) -> u64 {
         self.coordination
             .determine_max_safe_checkpoint_frame(self.load_coordination_snapshot().max_frame)
@@ -5396,6 +5479,7 @@ impl WalFile {
     /// 2. max_frame_read_lock_index == 0 - this means that transaction was initiated to read data from DB file
     /// 3. nbackfills > 0 - otherwise nothing was backfilled and there is no reason to truncate header
     /// 4. max_frame == nbackfills - otherwise there are some non-checkpointed frames in the WAL and we can't truncate the log
+    #[quint(inline)]
     pub fn try_restart_log_before_write(&self) -> Result<()> {
         let max_frame_read_lock_index = self.max_frame_read_lock_index.load(Ordering::Acquire);
         if max_frame_read_lock_index != 0 {
@@ -5436,6 +5520,7 @@ impl WalFile {
         result
     }
 
+    #[quint(action, ret)]
     fn restart_log(&self) -> Result<()> {
         tracing::debug!("restart_log");
         let snapshot = self.coordination.begin_restart(self.io.as_ref())?;
@@ -5485,6 +5570,7 @@ impl WalFile {
         Ok(IOResult::Done(()))
     }
 
+    #[quint(inline)]
     fn apply_restart_snapshot(&self, snapshot: WalSnapshot) {
         self.set_last_checksum(snapshot.last_checksum);
         self.max_frame.store(snapshot.max_frame, Ordering::Release);
@@ -6170,6 +6256,7 @@ impl WalFileShared {
     /// This function updates the shared-memory structures so that the next
     /// client to write to the database (which may be this one) does so by
     /// writing frames into the start of the log file.
+    #[quint(inline)]
     fn restart_wal_header(&mut self, io: &dyn IO) {
         {
             let mut hdr = self.metadata.wal_header.lock();
