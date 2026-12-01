@@ -195,6 +195,17 @@ fn rty(t: &Type) -> String {
     n
 }
 
+/// Rust type name of a field: `tyname`, but an Option keeps its type argument, so that the
+/// payload of a field place has a type too.
+fn fty(t: &Type) -> String {
+    let n = tyname(t);
+    if n == "Option" {
+        rty(t)
+    } else {
+        n
+    }
+}
+
 /// The type argument of a type name that `rty` made.
 fn inner_ty(t: &str) -> Option<String> {
     let i = t.find('<')?;
@@ -535,6 +546,16 @@ impl PartialEq for Val {
     }
 }
 
+/// The pending I/O of the connection, a variable of the fs model.
+fn io_place() -> VarPlace {
+    VarPlace {
+        name: "io".into(),
+        idx: vec![],
+        ty: "Io".into(),
+        path: vec![],
+    }
+}
+
 fn q(s: impl Into<String>) -> Val {
     Val::Q(s.into(), None)
 }
@@ -595,6 +616,8 @@ struct VarInfo {
     rust_ty: Type,
     per_conn: bool,
     init: Option<String>,
+    /// Initial value as a Quint expression, for a variable that no Rust field holds.
+    qinit: Option<String>,
 }
 
 struct Ex<'a> {
@@ -603,6 +626,9 @@ struct Ex<'a> {
     binds: Vec<String>,
     nondets: Vec<String>,
     asserts: Vec<String>,
+    /// Enabling conditions of the action: a path that reaches an `env` fn, or that fails the
+    /// `guard` of the action, is not a step of the action.
+    guards: Vec<String>,
     tmp: usize,
     self_ty: Vec<String>,
     ctx: String,
@@ -742,6 +768,15 @@ impl<'a> Ex<'a> {
         };
         let a = self.hoist(a);
         self.asserts.push(a);
+    }
+
+    /// Remove the path from the action: the action is enabled only when its conditions do
+    /// not hold.
+    fn block(&mut self, p: &Path) -> Res {
+        let c = and_all(&p.conds);
+        let g = if c == "true" { "false".to_string() } else { not(&c) };
+        self.guards.push(g);
+        vec![]
     }
 
     fn base(&self, name: &str) -> String {
@@ -1613,6 +1648,21 @@ impl<'a> Ex<'a> {
                         .collect()
                 })
             }
+            // The I/O is pending: the step returns `Done(None)` in the model, and the caller runs it
+            // again after an environment action completes the I/O.
+            "io_yield_one" => vec![(
+                p,
+                Out::Ret(Val::Variant(
+                    "Ok".into(),
+                    Some(Box::new(Val::Variant("None".into(), None))),
+                )),
+            )],
+            // IOResult::IO is not in the model, so the macro is the `?` operator.
+            "return_if_io" => {
+                let e: Expr = mac.parse_body().unwrap_or_else(|e| self.fail(e));
+                let t: Expr = syn::parse_quote!(#e?);
+                self.ev(p, &t)
+            }
             "trace" | "debug" | "info" | "warn" | "error" | "turso_debug_assert" | "instrument" => {
                 vec![(p, Out::V(Val::Unit))]
             }
@@ -1907,7 +1957,7 @@ impl<'a> Ex<'a> {
                     };
                     let ok = match &v {
                         Val::Variant(c, _) if c == "Some" || c == "None" => "Some",
-                        Val::Q(_, Some(t)) if t == "Option" => "Some",
+                        Val::Q(_, Some(t)) if t == "Option" || t.starts_with("Option<") => "Some",
                         _ => "Ok",
                     };
                     for (p, pl, matched) in self.ctor_test(p, &v, ok) {
@@ -2009,6 +2059,23 @@ impl<'a> Ex<'a> {
                     let mut p = p;
                     match place {
                         Val::Opaque => {}
+                        // The assignment drops the old value of an Option place.
+                        Val::Var(vp) if vp.ty.starts_with("Option<") => {
+                            let v = self
+                                .q_text_typed(&vs[1], &vp.ty)
+                                .unwrap_or_else(|| self.fail("store of opaque value"));
+                            let old = self.read_var(&p, &vp);
+                            let old = Val::Q(self.hoist(old), Some(vp.ty.clone()));
+                            for (mut p, o) in self.drop_val(p, &old) {
+                                if matches!(o, Out::V(_)) {
+                                    self.write_var(&mut p, &vp, v.clone());
+                                    out.push((p, Out::V(Val::Unit)));
+                                } else {
+                                    out.push((p, o));
+                                }
+                            }
+                            continue;
+                        }
                         Val::Var(vp) if self.plain(&vp.ty) => {
                             let v = self
                                 .q_text(&vs[1], None)
@@ -2123,6 +2190,10 @@ impl<'a> Ex<'a> {
                 if let Some(imp) = f.qa.kv.get("dyn_impl") {
                     return Val::Obj(imp.clone());
                 }
+                // A file of the fs model.
+                if let Some(file) = f.qa.kv.get("file") {
+                    return Val::Str(file.clone());
+                }
                 let ft = tyname(&f.ty);
                 if self.m.is_state(&ft) {
                     Val::Obj(ft)
@@ -2140,7 +2211,7 @@ impl<'a> Ex<'a> {
                     sd.fields
                         .iter()
                         .find(|f| f.name == name)
-                        .map(|f| (f.qa.has("skip"), tyname(&f.ty)))
+                        .map(|f| (f.qa.has("skip"), fty(&f.ty)))
                 });
                 match fty {
                     Some(Some((true, _))) => Val::Opaque,
@@ -2161,7 +2232,7 @@ impl<'a> Ex<'a> {
                 let mut path = vp.path.clone();
                 path.push(name);
                 Val::Var(VarPlace {
-                    ty: tyname(&f.ty),
+                    ty: fty(&f.ty),
                     path,
                     ..vp
                 })
@@ -2317,6 +2388,13 @@ impl<'a> Ex<'a> {
         if segs.len() == 1 && self.m.fns.contains_key(&(String::new(), joined.clone())) {
             return self.call_fn(p, "", &joined, None, &args);
         }
+        // A free fn called through its module, such as `sqlite3_ondisk::begin_sync`.
+        if segs.len() == 2
+            && segs[0].starts_with(|c: char| c.is_ascii_lowercase())
+            && self.m.fns.contains_key(&(String::new(), segs[1].clone()))
+        {
+            return self.call_fn(p, "", &segs[1].clone(), None, &args);
+        }
         if segs.len() != 2 {
             self.fail(format!("call of {joined}"));
         }
@@ -2337,6 +2415,45 @@ impl<'a> Ex<'a> {
         };
         if qa.has("opaque") {
             return vec![(p, Out::V(Val::Opaque))];
+        }
+        // Hand-written environment actions model this fn, so an action that calls it is not
+        // enabled on this path.
+        if qa.has("env") {
+            return self.block(&p);
+        }
+        // An I/O submission: the fs model holds the pending I/O of the connection until an
+        // environment action completes it.
+        if let Some(op) = qa.kv.get("io") {
+            let op = op.clone();
+            let fparam = qa.kv.get("io_file").cloned().unwrap_or_else(|| {
+                self.fail(format!("{ty}::{name}: io without io_file"))
+            });
+            let fi = f
+                .sig
+                .inputs
+                .iter()
+                .filter(|a| matches!(a, FnArg::Typed(_)))
+                .position(|a| matches!(a, FnArg::Typed(t) if matches!(&*t.pat, Pat::Ident(pi) if pi.ident == fparam)))
+                .unwrap_or_else(|| self.fail(format!("{ty}::{name}: no parameter {fparam}")));
+            let is_result = matches!(&f.sig.output, syn::ReturnType::Type(_, t) if tyname(t) == "Result");
+            return self.with_vals(p, args, move |s, mut p, vs| {
+                let Val::Str(file) = &vs[fi] else {
+                    s.fail(format!("io file is not a #[quint(file)] field: {:?}", vs[fi]))
+                };
+                let cur = s.read_var(&p, &io_place());
+                s.assert(&p, format!("({cur}.st == \"none\")"));
+                s.write_var(
+                    &mut p,
+                    &io_place(),
+                    format!("{{ op: \"{op}\", file: \"{file}\", arg: 0, st: \"pending\" }}"),
+                );
+                let r = if is_result {
+                    Val::Variant("Ok".into(), Some(Box::new(Val::Opaque)))
+                } else {
+                    Val::Opaque
+                };
+                vec![(p, Out::V(r))]
+            });
         }
         if qa.has("abstract") {
             let (qname, ps) = abstract_sig(m, f);
@@ -2449,7 +2566,12 @@ impl<'a> Ex<'a> {
         for (p, o) in self.ev(p, recv_expr) {
             let recv = match (o, member) {
                 (Out::V(v), Some(mem)) => {
-                    let v = self.rv(&p, v);
+                    let v = match v {
+                        Val::Var(vp) if vp.idx.is_empty() && self.m.is_record(&vp.ty) => {
+                            Val::Var(vp)
+                        }
+                        v => self.rv(&p, v),
+                    };
                     self.field(v, mem)
                 }
                 (Out::V(v), None) => v,
@@ -2469,9 +2591,26 @@ impl<'a> Ex<'a> {
             if matches!(m, "read" | "write" | "lock") && args.is_empty() && self.plain(&vp.ty) {
                 return vec![(p, Out::V(recv.clone()))];
             }
-            if m == "take" && args.is_empty() && vp.idx.is_empty() && vp.ty == "Option" {
+            let opt = vp.ty == "Option" || vp.ty.starts_with("Option<");
+            // An Option place stays a place, so that `x.as_mut().expect(..).f = v` writes it.
+            if opt && matches!(m, "as_ref" | "as_mut") {
+                return vec![(p, Out::V(recv.clone()))];
+            }
+            if matches!(m, "expect" | "unwrap") && vp.ty.starts_with("Option<") && vp.idx.is_empty() {
+                let mut vp = vp.clone();
+                let cur = self.read_var(&p, &vp);
+                self.assert(&p, format!("({cur}.tag == \"Some\")"));
+                vp.ty = inner_ty(&vp.ty).unwrap();
+                vp.path.push("v".into());
+                return vec![(p, Out::V(Val::Var(vp)))];
+            }
+            if m == "take" && args.is_empty() && vp.idx.is_empty() && opt {
                 let vp = vp.clone();
-                let ty = self.option_var_ty(&vp);
+                let ty = if vp.ty == "Option" {
+                    self.option_var_ty(&vp)
+                } else {
+                    vp.ty.clone()
+                };
                 let mut p = p;
                 let cur = self.read_var(&p, &vp);
                 let cur = self.hoist(cur);
@@ -2486,7 +2625,10 @@ impl<'a> Ex<'a> {
         match &recv {
             Val::Opaque => vec![(p, Out::V(Val::Opaque))],
             Val::Obj(ty) => {
-                if matches!(m, "read" | "write" | "lock") && args.is_empty() {
+                if matches!(
+                    m,
+                    "read" | "write" | "lock" | "as_ref" | "as_mut" | "clone" | "unwrap" | "expect"
+                ) {
                     return vec![(p, Out::V(recv.clone()))];
                 }
                 let ty = ty.clone();
@@ -2623,8 +2765,11 @@ impl<'a> Ex<'a> {
                 )),
                 "unwrap" | "expect" => {
                     self.assert(&p, format!("({e}.tag == \"Some\" or {e}.tag == \"Ok\")"));
-                    q(format!("{e}.v"))
+                    Val::Q(format!("{e}.v"), ty.as_deref().and_then(inner_ty))
                 }
+                // `take` on a value: the model drops the write back to the value, which is a
+                // local copy.
+                "take" => recv.clone(),
                 "expect_err" => {
                     self.assert(&p, format!("({e}.tag != \"Ok\")"));
                     q(format!("{e}.tag"))
@@ -3154,6 +3299,60 @@ fn quint_param_ty(m: &Model, t: &Type) -> Option<String> {
     m.qty(t)
 }
 
+/// Apply the `guard` of an action: a bool expression, or `let PAT = EXPR` that binds the
+/// parameters of the fn. Paths that fail the guard are blocked. A bound value that is opaque
+/// keeps the value of the parameter.
+fn guard(ex: &mut Ex, p: Path, g: &str, aname: &str) -> Path {
+    let ge: syn::ExprIf = syn::parse_str(&format!("if {g} {{}}"))
+        .unwrap_or_else(|e| panic!("{aname}: guard: {e}"));
+    let mut kept = vec![];
+    let (e, pat) = match &*ge.cond {
+        Expr::Let(l) => (&*l.expr, Some(&*l.pat)),
+        c => (c, None),
+    };
+    for (pp, o) in ex.ev(p, e) {
+        let Out::V(v) = o else {
+            panic!("{aname}: guard leaves early")
+        };
+        let v = ex.rv(&pp, v);
+        match pat {
+            Some(pat) => {
+                for (pp, m) in ex.pmatch(pp, pat, &v) {
+                    match m {
+                        Some(bs) => kept.push((pp, bs)),
+                        None => {
+                            ex.block(&pp);
+                        }
+                    }
+                }
+            }
+            None => {
+                let c = ex.cond_of(&v);
+                let (t, f) = ex.fork(pp, &c);
+                if let Some(f) = f {
+                    ex.block(&f);
+                }
+                if let Some(t) = t {
+                    kept.push((t, vec![]));
+                }
+            }
+        }
+    }
+    assert_eq!(kept.len(), 1, "{aname}: guard must keep one path");
+    let (mut p, bs) = kept.pop().unwrap();
+    for (k, v) in bs {
+        if matches!(v, Val::Opaque) {
+            continue;
+        }
+        let scope = &mut p.locals[0];
+        match scope.iter_mut().find(|(n, _)| *n == k) {
+            Some(slot) => slot.1 = v,
+            None => scope.push((k, v)),
+        }
+    }
+    p
+}
+
 fn gen_action(
     m: &Model,
     vars: &BTreeMap<String, VarInfo>,
@@ -3171,6 +3370,7 @@ fn gen_action(
         binds: vec![],
         nondets: vec![],
         asserts: vec![],
+        guards: vec![],
         tmp: 0,
         self_ty: vec![ty.clone()],
         ctx: aname.clone(),
@@ -3186,6 +3386,8 @@ fn gen_action(
         st: BTreeMap::new(),
         locals: vec![vec![]],
     };
+    // `self` is bound first, so that an `args` expression can read it.
+    p.locals = vec![vec![("self".to_string(), Val::Obj(ty.clone()))]];
     let mut scope = vec![];
     for a in &f.sig.inputs {
         match a {
@@ -3213,6 +3415,20 @@ fn gen_action(
         }
     }
     p.locals = vec![scope];
+    // `io_ready`: the step runs after the pending I/O of the connection completed without an
+    // error. `io_err`: the step handles the error of the pending I/O. Both consume it.
+    if qa.has("io_ready") || qa.has("io_err") {
+        assert!(per_conn, "{aname}: io_ready or io_err on a shared struct");
+        ex.guards.push(if qa.has("io_ready") {
+            "io_ready(io.get(c))".into()
+        } else {
+            "io.get(c).st == \"err\"".into()
+        });
+        p.st.insert("io".into(), "IO_NONE".into());
+    }
+    if let Some(g) = qa.kv.get("guard") {
+        p = guard(&mut ex, p, g, &aname);
+    }
     let res = ex.ev_block(p, &f.block);
     let ret_rty = match &f.sig.output {
         syn::ReturnType::Type(_, t) => Some(rty(t)),
@@ -3246,7 +3462,23 @@ fn gen_action(
     if res.len() != 1 {
         panic!("{aname}: {} paths could not be merged", res.len());
     }
-    let (fp, fo) = res.pop().unwrap();
+    let (mut fp, fo) = res.pop().unwrap();
+    // An error result of an `io_ready` step is the error of the operation: the caller handles
+    // it in the same way as an I/O error.
+    if qa.has("io_ready") {
+        if let (Out::V(rv), Some(t)) = (&fo, &ret_rty) {
+            if t.starts_with("Result") || t.starts_with("IOResultOr") {
+                let rq = ex
+                    .q_text_typed(rv, t)
+                    .unwrap_or_else(|| panic!("{aname}: return value {rv:?}"));
+                let cur = fp.st["io"].clone();
+                fp.st.insert(
+                    "io".into(),
+                    format!("if ({rq}.tag == \"Ok\") {cur} else IO_ERR"),
+                );
+            }
+        }
+    }
     let mut assigns = vec![];
     let mut ok = String::from("WalGen_ok");
     for a in &ex.asserts {
@@ -3288,6 +3520,9 @@ fn gen_action(
         let _ = writeln!(text, "    {b}");
     }
     let _ = writeln!(text, "    all {{");
+    for g in &ex.guards {
+        let _ = writeln!(text, "      {g},");
+    }
     for a in &assigns {
         let _ = writeln!(text, "      {a},");
     }
@@ -3333,9 +3568,27 @@ fn main() {
                     rust_ty: f.ty.clone(),
                     per_conn: sd.qa.has("per_conn"),
                     init: f.qa.kv.get("init").cloned(),
+                    qinit: None,
                 },
             );
         }
+    }
+    // The pending I/O of each connection (fs.qnt), when a fn submits I/O.
+    if m
+        .fns
+        .values()
+        .any(|f| f.qa.as_ref().is_some_and(|q| q.kv.contains_key("io")))
+    {
+        vars.insert(
+            "io".into(),
+            VarInfo {
+                qty: "Io".into(),
+                rust_ty: syn::parse_quote!(()),
+                per_conn: true,
+                init: None,
+                qinit: Some("IO_NONE".into()),
+            },
+        );
     }
     let mut out = String::new();
     let _ = writeln!(
@@ -3465,6 +3718,7 @@ fn main() {
         binds: vec![],
         nondets: vec![],
         asserts: vec![],
+        guards: vec![],
         tmp: 0,
         self_ty: vec![],
         ctx: "init".into(),
@@ -3505,7 +3759,10 @@ fn main() {
                 let v = ex.ev1(&mut p, &e);
                 ex.q_text(&v, None).unwrap()
             }
-            (None, _) => m.default_q(&vi.rust_ty),
+            (None, _) => match &vi.qinit {
+                Some(qi) => qi.clone(),
+                None => m.default_q(&vi.rust_ty),
+            },
         };
         let v = if vi.init.is_some() {
             let _ = writeln!(out, "  pure val {vn}_INIT = {v}");
