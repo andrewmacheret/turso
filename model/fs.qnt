@@ -48,9 +48,11 @@ module fs {
   // The pending I/O of one connection. The generated code submits an operation (st
   // "pending"). Env_io_ok and Env_io_err complete it (st "ok" or "err"), and the next step of
   // the connection consumes the result (st "none").
-  type Io = { op: str, file: str, arg: int, st: str }
-  pure val IO_NONE: Io = { op: "", file: "", arg: 0, st: "none" }
-  pure val IO_ERR: Io = { op: "", file: "", arg: 0, st: "err" }
+  // `pages` is the set of page ids that the operation writes, such as the pages of one WAL
+  // append.
+  type Io = { op: str, file: str, arg: int, pages: Set[int], st: str }
+  pure val IO_NONE: Io = { op: "", file: "", arg: 0, pages: Set(), st: "none" }
+  pure val IO_ERR: Io = { op: "", file: "", arg: 0, pages: Set(), st: "err" }
   pure def io_ready(x: Io): bool = x.st == "none" or x.st == "ok"
 
   // The file system after the pending operation x completed without an error.

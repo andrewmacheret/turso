@@ -251,6 +251,11 @@ fn array_len(t: &Type) -> Option<usize> {
     }
 }
 
+/// A set of integers, such as a set of page ids. The model holds it as a Quint `Set[int]`.
+fn is_set_ty(n: &str) -> bool {
+    matches!(n, "RoaringBitmap" | "HashSet" | "BTreeSet")
+}
+
 fn is_int_ty(n: &str) -> bool {
     matches!(
         n,
@@ -466,6 +471,7 @@ impl Model {
             "bool" | "AtomicBool" => return Some("bool".into()),
             "()" => return Some("int".into()),
             "LimboError" => return Some("str".into()),
+            n if is_set_ty(n) => return Some("Set[int]".into()),
             "Option" | "Result" | "IOResultOr" => {
                 let inner = generic_arg(t)
                     .map(|a| self.qty(a))
@@ -498,6 +504,7 @@ impl Model {
         match n.as_str() {
             "bool" | "AtomicBool" => "false".into(),
             "LimboError" => "\"\"".into(),
+            n if is_set_ty(n) => "Set()".into(),
             "Option" | "Result" | "IOResultOr" => {
                 let inner = generic_arg(t)
                     .map(|a| self.default_q(a))
@@ -652,6 +659,9 @@ struct Ex<'a> {
     hoisted: HashMap<String, String>,
     /// Quint expression -> bit range [lo, hi) that holds all of its set bits.
     bits: HashMap<String, (u32, u32)>,
+    /// Depth of the set loops that run now. A `val` outside the fold of a set loop cannot
+    /// see the variables of the fold, so `hoist` makes no `val` inside one.
+    in_fold: usize,
 }
 
 fn is_simple(e: &str) -> bool {
@@ -754,6 +764,9 @@ impl<'a> Ex<'a> {
         // The expressions are pure, so one `val` can stand for each copy of an expression.
         if let Some(n) = self.hoisted.get(&e) {
             return n.clone();
+        }
+        if self.in_fold > 0 {
+            return format!("({e})");
         }
         let n = format!("t{}", self.tmp);
         self.tmp += 1;
@@ -1238,7 +1251,7 @@ impl<'a> Ex<'a> {
         self.write_var(
             &mut p,
             &io_place(),
-            format!("{{ op: \"{op}\", file: \"{file}\", arg: 0, st: \"pending\" }}"),
+            format!("{{ op: \"{op}\", file: \"{file}\", arg: 0, pages: Set(), st: \"pending\" }}"),
         );
         p
     }
@@ -2771,6 +2784,32 @@ impl<'a> Ex<'a> {
             if matches!(m, "read" | "write" | "lock") && args.is_empty() && self.plain(&vp.ty) {
                 return vec![(p, Out::V(recv.clone()))];
             }
+            if is_set_ty(&vp.ty) && matches!(m, "insert" | "remove" | "clear") {
+                let vp = vp.clone();
+                let m = m.to_string();
+                return self.with_vals(p, &args, move |s, mut p, vs| {
+                    let cur = s.read_var(&p, &vp);
+                    let cur = s.hoist(cur);
+                    let r = if m == "clear" {
+                        s.write_var(&mut p, &vp, "Set()".into());
+                        Val::Unit
+                    } else {
+                        let x = s
+                            .q_text(&vs[0], None)
+                            .unwrap_or_else(|| s.fail(format!("set {m} of an opaque value")));
+                        let new = if m == "insert" {
+                            format!("{cur}.union(Set({x}))")
+                        } else {
+                            format!("{cur}.exclude(Set({x}))")
+                        };
+                        s.write_var(&mut p, &vp, new);
+                        // insert returns true for a new element, remove for an old element.
+                        let had = format!("{cur}.contains({x})");
+                        q(if m == "insert" { not(&had) } else { had })
+                    };
+                    vec![(p, Out::V(r))]
+                });
+            }
             let opt = vp.ty == "Option" || vp.ty.starts_with("Option<");
             // An Option place stays a place, so that `x.as_mut().expect(..).f = v` writes it.
             if opt && matches!(m, "as_ref" | "as_mut") {
@@ -2925,6 +2964,18 @@ impl<'a> Ex<'a> {
             }
         }
         let v = |x: Val| vec![(p.clone(), Out::V(x))];
+        if let Val::Q(e, Some(t)) = &recv {
+            if is_set_ty(t) {
+                let a = vs.first().and_then(|x| self.q_text(x, None));
+                let r = match m {
+                    "contains" => q(format!("{e}.contains({})", a.unwrap())),
+                    "len" => Val::Q(format!("{e}.size()"), Some("u64".into())),
+                    "is_empty" => q(format!("({e}.size() == 0)")),
+                    _ => self.fail(format!("set method {m}")),
+                };
+                return v(r);
+            }
+        }
         if let Val::Q(e, ty) = &recv {
             let ty = ty.clone();
             let a = vs.first().and_then(|x| self.q_text(x, None));
@@ -3368,6 +3419,9 @@ impl<'a> Ex<'a> {
 
     fn ev_for(&mut self, p: Path, f: &syn::ExprForLoop) -> Res {
         let mut p = p;
+        if let Some(set) = self.set_items(&mut p, &f.expr) {
+            return self.ev_for_set(p, f, set);
+        }
         let items = self.loop_items(&mut p, &f.expr);
         let mut active = vec![p];
         let mut done: Res = vec![];
@@ -3400,6 +3454,109 @@ impl<'a> Ex<'a> {
     /// Unrolls a `while` loop until no path stays in the loop. A path stays only while the
     /// condition can hold, so a CAS retry loop whose CAS cannot fail in one atomic step ends
     /// after one iteration.
+    /// The Quint set that a loop runs over, when the loop runs over a set place.
+    fn set_items(&mut self, p: &mut Path, e: &Expr) -> Option<String> {
+        let mut e = e;
+        loop {
+            match e {
+                Expr::Reference(r) => e = &r.expr,
+                Expr::Paren(r) => e = &r.expr,
+                Expr::MethodCall(mc) if mc.method == "iter" && mc.args.is_empty() => {
+                    e = &mc.receiver
+                }
+                _ => break,
+            }
+        }
+        let place = match e {
+            Expr::Field(_) | Expr::Path(_) => true,
+            Expr::MethodCall(mc) => {
+                matches!(mc.method.to_string().as_str(), "read" | "write" | "lock")
+            }
+            _ => false,
+        };
+        if !place {
+            return None;
+        }
+        match self.ev1(p, e) {
+            Val::Var(vp) if is_set_ty(&vp.ty) => Some(self.read_var(p, &vp)),
+            Val::Q(s, Some(t)) if is_set_ty(&t) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// A loop over a set is a Quint `fold`. The accumulator holds the state variables that
+    /// the body writes. A Quint set has no order, so the body must give the same result in
+    /// any order. The body must not return, break, assign a local of the caller, or add a
+    /// nondeterministic choice, an assertion or a guard.
+    fn ev_for_set(&mut self, p: Path, f: &syn::ExprForLoop, set: String) -> Res {
+        let n = self.tmp;
+        self.tmp += 1;
+        let (acc, x) = (format!("__acc{n}"), format!("__x{n}"));
+        let names: Vec<String> = self.vars.keys().cloned().collect();
+        let counts = (self.nondets.len(), self.asserts.len(), self.guards.len());
+        let run = |s: &mut Self, written: &[String]| -> Path {
+            let mut q = p.clone();
+            for w in written {
+                q.st.insert(w.clone(), format!("{acc}.{w}"));
+            }
+            let mut binds = vec![];
+            for (_, bs) in s.pmatch(q.clone(), &f.pat, &Val::Q(x.clone(), Some("u64".into()))) {
+                let Some(b) = bs else {
+                    s.fail("refutable set loop pattern")
+                };
+                binds = b;
+            }
+            q.locals.push(binds);
+            s.in_fold += 1;
+            let res = s.ev_block(q, &f.body);
+            let res = s.merge(res);
+            s.in_fold -= 1;
+            if res.len() != 1 || !matches!(res[0].1, Out::V(_) | Out::Cont) {
+                s.fail("set loop body with more than one exit")
+            }
+            let mut q = res.into_iter().next().unwrap().0;
+            q.locals.pop();
+            if q.conds != p.conds || format!("{:?}", q.locals) != format!("{:?}", p.locals) {
+                s.fail("set loop body that forks or assigns a local of the caller")
+            }
+            if (s.nondets.len(), s.asserts.len(), s.guards.len()) != counts {
+                s.fail("set loop body with a choice, an assertion or a guard")
+            }
+            q
+        };
+        // The first run finds the variables that the body writes when it reads them from
+        // the accumulator; the second run reads only those from the accumulator.
+        let q1 = run(self, &names);
+        let written: Vec<String> = names
+            .iter()
+            .filter(|w| q1.st.get(*w) != Some(&format!("{acc}.{w}")))
+            .cloned()
+            .collect();
+        let q2 = run(self, &written);
+        let mut p = p;
+        if written.is_empty() {
+            return vec![(p, Out::V(Val::Unit))];
+        }
+        let field = |q: &Path, w: &String| q.st.get(w).cloned().unwrap_or_else(|| self.base(w));
+        let init: Vec<String> = written
+            .iter()
+            .map(|w| format!("{w}: {}", field(&p, w)))
+            .collect();
+        let next: Vec<String> = written
+            .iter()
+            .map(|w| format!("{w}: {}", field(&q2, w)))
+            .collect();
+        let fold = self.hoist(format!(
+            "{set}.fold({{ {} }}, ({acc}, {x}) => {{ {} }})",
+            init.join(", "),
+            next.join(", ")
+        ));
+        for w in &written {
+            p.st.insert(w.clone(), format!("{fold}.{w}"));
+        }
+        vec![(p, Out::V(Val::Unit))]
+    }
+
     fn ev_while(&mut self, p: Path, w: &syn::ExprWhile) -> Res {
         let mut active = vec![p];
         let mut done: Res = vec![];
@@ -3573,6 +3730,7 @@ fn gen_action(
         ctx: aname.clone(),
         hoisted: HashMap::new(),
         bits: HashMap::new(),
+        in_fold: 0,
     };
     let mut params = vec![];
     if per_conn {
@@ -3921,6 +4079,7 @@ fn main() {
         ctx: "init".into(),
         hoisted: HashMap::new(),
         bits: HashMap::new(),
+        in_fold: 0,
     };
     let mut inits = vec![];
     for (vn, vi) in &vars {
