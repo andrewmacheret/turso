@@ -4883,11 +4883,7 @@ fn insert_value_sources(
                 .unwrap_or(crate::dialect::CastSource::Unnamed),
             None => {
                 let default = column_default_expr(mapping.column, true, resolver);
-                crate::translate::expr::expr_type::cast_source_of(
-                    &default,
-                    &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
-                    resolver.schema(),
-                )
+                crate::translate::expr::stored_default_source(mapping.column, &default, resolver)
             }
         })
         .collect()

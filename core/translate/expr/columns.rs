@@ -168,11 +168,7 @@ pub(crate) fn emit_encoded_default(
         resolver,
         NoConstantOptReason::RegisterReuse,
     )?;
-    let source = super::expr_type::cast_source_of(
-        default_expr,
-        &super::expr_type::TypeEnv::new(None, resolver),
-        resolver.schema(),
-    );
+    let source = stored_default_source(column, default_expr, resolver);
     crate::translate::emitter::new_values::emit_assignment_cast(
         program,
         resolver,
@@ -188,5 +184,34 @@ pub(crate) fn emit_encoded_default(
         None,
         table_name,
         &ColumnLayout::Identity { column_count: 1 },
+    )
+}
+
+/// The source of `default`, the DEFAULT that a row of `column` takes, for its
+/// cast to the type of the column.
+///
+/// The dialect checks the DEFAULT of a column when the column is made
+/// (`check_default_type`), with the casts that it has then. A DEFAULT of the
+/// column that the casts of the dialect refuse now was stored by an earlier
+/// version, whose casts allowed it, such as `5` for a jsonb column. Such a
+/// DEFAULT has no source type, so the dialect leaves its cast to the rules of
+/// the engine, as the earlier version did. Without this, a statement that
+/// reads the column or takes its DEFAULT would fail.
+pub(crate) fn stored_default_source(
+    column: &Column,
+    default: &ast::Expr,
+    resolver: &Resolver,
+) -> crate::dialect::CastSource {
+    // `default` is the DEFAULT of the column when it has one, else the DEFAULT
+    // of its type, which nothing checked when the column was made.
+    if column.default.is_some()
+        && crate::translate::schema::check_default_type(column, resolver).is_err()
+    {
+        return crate::dialect::CastSource::Unnamed;
+    }
+    super::expr_type::cast_source_of(
+        default,
+        &super::expr_type::TypeEnv::new(None, resolver),
+        resolver.schema(),
     )
 }
