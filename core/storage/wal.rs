@@ -1397,36 +1397,13 @@ impl WalCoordination for InProcessWalCoordination {
             .load(Ordering::Acquire)
     }
 
+    #[quint(inline)]
     fn prepare_wal_header(&self, io: &dyn IO, page_size: PageSize) -> Option<WalHeader> {
-        let mut shared: crate::sync::RwLockWriteGuard<'_, WalFileShared> = self.shared.write();
+        let mut shared = self.shared.write();
         if shared.metadata.initialized.load(Ordering::Acquire) {
             return None;
         }
-
-        let (header, checksum) = {
-            let mut hdr = shared.metadata.wal_header.lock();
-            hdr.magic = if cfg!(target_endian = "big") {
-                WAL_MAGIC_BE
-            } else {
-                WAL_MAGIC_LE
-            };
-            if hdr.page_size == 0 {
-                hdr.page_size = page_size.get();
-            }
-            if hdr.salt_1 == 0 && hdr.salt_2 == 0 {
-                hdr.salt_1 = io.generate_random_number() as u32;
-                hdr.salt_2 = io.generate_random_number() as u32;
-            }
-
-            let prefix = &hdr.as_bytes()[..WAL_HEADER_SIZE - 8];
-            let use_native = (hdr.magic & 1) != 0;
-            let (c1, c2) = checksum_wal(prefix, &hdr, (0, 0), use_native);
-            hdr.checksum_1 = c1;
-            hdr.checksum_2 = c2;
-            (*hdr, (c1, c2))
-        };
-        shared.metadata.last_checksum = checksum;
-        Some(header)
+        Some(fill_wal_header(&mut shared, io, page_size))
     }
 
     fn mark_initialized(&self) {
@@ -1515,6 +1492,36 @@ impl WalCoordination for InProcessWalCoordination {
     fn shared_wal_state(&self) -> Arc<RwLock<WalFileShared>> {
         self.shared.clone()
     }
+}
+
+/// Sets the magic, the page size, the salts and the checksum of the shared WAL header,
+/// and returns a copy of it.
+#[quint(opaque)]
+fn fill_wal_header(shared: &mut WalFileShared, io: &dyn IO, page_size: PageSize) -> WalHeader {
+    let (header, checksum) = {
+        let mut hdr = shared.metadata.wal_header.lock();
+        hdr.magic = if cfg!(target_endian = "big") {
+            WAL_MAGIC_BE
+        } else {
+            WAL_MAGIC_LE
+        };
+        if hdr.page_size == 0 {
+            hdr.page_size = page_size.get();
+        }
+        if hdr.salt_1 == 0 && hdr.salt_2 == 0 {
+            hdr.salt_1 = io.generate_random_number() as u32;
+            hdr.salt_2 = io.generate_random_number() as u32;
+        }
+
+        let prefix = &hdr.as_bytes()[..WAL_HEADER_SIZE - 8];
+        let use_native = (hdr.magic & 1) != 0;
+        let (c1, c2) = checksum_wal(prefix, &hdr, (0, 0), use_native);
+        hdr.checksum_1 = c1;
+        hdr.checksum_2 = c2;
+        (*hdr, (c1, c2))
+    };
+    shared.metadata.last_checksum = checksum;
+    header
 }
 
 /// Per-connection WAL coordination that delegates to the mmap'd tshm authority.
@@ -4645,6 +4652,7 @@ impl Wal for WalFile {
         Ok(pages)
     }
 
+    #[quint(inline)]
     fn prepare_wal_start(&self, page_size: PageSize) -> Result<Option<Completion>> {
         if self.coordination.wal_is_initialized() {
             return Ok(None);
@@ -4659,34 +4667,8 @@ impl Wal for WalFile {
         self.set_last_checksum((header.checksum_1, header.checksum_2));
 
         self.max_frame.store(0, Ordering::Release);
-        let file = self.coordination.wal_file()?;
-        let mut group = CompletionGroup::new(|_| {});
-        let _header_c =
-            sqlite3_ondisk::begin_write_wal_header(file.as_ref(), &header, Some(&mut group))?;
-
-        // After a RESTART or try_restart_log_before_write the WAL file may
-        // still contain orphaned frames from the previous epoch. Truncate
-        // them so that classify_authority_snapshot_against_wal does not see a
-        // length mismatch and unnecessarily fall back to a full disk scan
-        // (which can race with concurrent writers and corrupt the authority).
-        let should_skip_truncate = match file.size() {
-            Ok(size) => size <= WAL_HEADER_SIZE as u64,
-            Err(_) => {
-                tracing::warn!("Failed to get WAL file size");
-                true
-            }
-        };
-        if !should_skip_truncate {
-            let c = Completion::new_trunc(|res| {
-                if let Err(err) = res {
-                    tracing::warn!("WAL truncate of orphaned frames failed: {err}");
-                }
-            });
-            let _trunc_c = start_in_group(Some(&mut group), c, |c| {
-                file.truncate(WAL_HEADER_SIZE as u64, c)
-            })?;
-        }
-        Ok(Some(group.build()))
+        let c = self.write_wal_header(&header)?;
+        Ok(Some(c))
     }
 
     #[aristo::intent(
@@ -4695,6 +4677,9 @@ impl Wal for WalFile {
         verify = "full",
         parent = "wal_protocol_correctness"
     )]
+    // The model sets `initialized` when this I/O completes without an error (wal_env.qnt
+    // Env_io_ok), as the completion callback does.
+    #[quint(io = "header_sync", io_file = "wal")]
     fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<Completion> {
         let file = self.coordination.wal_file()?;
         let coordination = self.coordination.clone();
@@ -5012,6 +4997,39 @@ impl Wal for WalFile {
 }
 
 impl WalFile {
+    /// Submits the write of the WAL header. After a RESTART or try_restart_log_before_write
+    /// the WAL file may still contain orphaned frames from the previous epoch, so the same
+    /// completion group also truncates them.
+    #[quint(io = "wal_header", io_file = "wal")]
+    fn write_wal_header(&self, header: &WalHeader) -> Result<Completion> {
+        let file = self.coordination.wal_file()?;
+        let mut group = CompletionGroup::new(|_| {});
+        let _header_c =
+            sqlite3_ondisk::begin_write_wal_header(file.as_ref(), header, Some(&mut group))?;
+
+        // Truncate the orphaned frames so that classify_authority_snapshot_against_wal does
+        // not see a length mismatch and unnecessarily fall back to a full disk scan (which
+        // can race with concurrent writers and corrupt the authority).
+        let should_skip_truncate = match file.size() {
+            Ok(size) => size <= WAL_HEADER_SIZE as u64,
+            Err(_) => {
+                tracing::warn!("Failed to get WAL file size");
+                true
+            }
+        };
+        if !should_skip_truncate {
+            let c = Completion::new_trunc(|res| {
+                if let Err(err) = res {
+                    tracing::warn!("WAL truncate of orphaned frames failed: {err}");
+                }
+            });
+            let _trunc_c = start_in_group(Some(&mut group), c, |c| {
+                file.truncate(WAL_HEADER_SIZE as u64, c)
+            })?;
+        }
+        Ok(group.build())
+    }
+
     #[cfg(host_shared_wal)]
     pub(crate) fn new_with_shared_coordination(
         io: Arc<dyn IO>,

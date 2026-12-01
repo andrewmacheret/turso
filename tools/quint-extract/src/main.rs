@@ -522,6 +522,8 @@ impl Model {
         match n.as_str() {
             "bool" | "AtomicBool" => "false".into(),
             "LimboError" => "\"\"".into(),
+            // The model keeps a completion only as the pending I/O of the connection.
+            "Completion" => "0".into(),
             n if is_set_ty(n) => "Set()".into(),
             "Vec" => "List()".into(),
             "Option" | "Result" | "IOResultOr" => {
@@ -4280,6 +4282,35 @@ fn main() {
             let _ = writeln!(out, "    {rn}' = {rn},");
         }
         let _ = writeln!(out, "  }}\n");
+    }
+    // One setter per shared variable. The environment changes shared state only when an I/O
+    // completes (a completion callback), so the setter also sets the I/O of the connection.
+    if vars.contains_key("io") {
+        for (vn, vi) in &vars {
+            if vi.per_conn {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "  action WalGen_set_io_{}(c: str, io_x: Io, x: {}): bool = all {{",
+                vn.split_once('_').map_or(vn.as_str(), |(_, f)| f),
+                vi.qty
+            );
+            let _ = writeln!(out, "    WalGen_ok' = WalGen_ok,");
+            for wn in vars.keys() {
+                if wn == vn {
+                    let _ = writeln!(out, "    {wn}' = x,");
+                } else if wn == "io" {
+                    let _ = writeln!(out, "    io' = io.set(c, io_x),");
+                } else {
+                    let _ = writeln!(out, "    {wn}' = {wn},");
+                }
+            }
+            for (rn, ..) in &ret_vars {
+                let _ = writeln!(out, "    {rn}' = {rn},");
+            }
+            let _ = writeln!(out, "  }}\n");
+        }
     }
     for (an, a) in actions {
         let mut keep = vec![];

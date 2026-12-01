@@ -4795,6 +4795,12 @@ impl Pager {
     /// One step of commit_wal_inner in CommitState::PrepareWal. It returns `Done(None)` when
     /// commit_wal_inner must run the step of the next state, and `Done(Some(()))` when the
     /// commit is done.
+    #[quint(
+        action,
+        io_ready,
+        guard = "matches!(self.commit_info.read().state, CommitState::PrepareWal)",
+        args(wal = "self.wal")
+    )]
     fn commit_phase_prepare_wal(&self, wal: &Arc<dyn Wal>) -> IOResultOr<Option<()>> {
         let page_sz = self.get_page_size_unchecked();
         let c = wal.prepare_wal_start(page_sz)?;
@@ -4803,17 +4809,30 @@ impl Pager {
             return Ok(IOResult::Done(None));
         };
         self.commit_info.write().state = CommitState::PrepareWalSync;
-        if !c.succeeded() {
+        if !Self::completion_succeeded(&c) {
             io_yield_one!(c);
         }
         Ok(IOResult::Done(None))
     }
 
+    /// Whether the completion finished without an error. The model does not keep completions:
+    /// the next phase waits for the pending I/O of the connection.
+    #[quint(opaque)]
+    fn completion_succeeded(c: &Completion) -> bool {
+        c.succeeded()
+    }
+
     /// One step of commit_wal_inner in CommitState::PrepareWalSync.
+    #[quint(
+        action,
+        io_ready,
+        guard = "matches!(self.commit_info.read().state, CommitState::PrepareWalSync)",
+        args(wal = "self.wal")
+    )]
     fn commit_phase_prepare_wal_sync(&self, wal: &Arc<dyn Wal>) -> IOResultOr<Option<()>> {
         let c = wal.prepare_wal_finish(self.get_sync_type())?;
         self.commit_info.write().state = CommitState::GetDbSize;
-        if !c.succeeded() {
+        if !Self::completion_succeeded(&c) {
             io_yield_one!(c);
         }
         Ok(IOResult::Done(None))
