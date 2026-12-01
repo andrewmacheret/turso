@@ -23,7 +23,7 @@ module wal_env {
 
   // Ghost state for the properties. `frames` decodes the wids that the fs holds.
   type Ghost = { frames: int -> Frame, ntxn: int, committed: Set[int], acked: Set[int], rolled: Set[int],
-                 errored: Set[int], tpages: int -> Set[int], bf_upto: int,
+                 errored: Set[int], tpages: int -> Set[int], bf_upto: int, bf_seq: int,
                  lost_acked: bool, rolled_recovered: bool, torn_accepted: bool,
                  ack_with_lost: bool, ck_owner: str, ck_kind: CoordinationCheckpointGuardKind }
 
@@ -64,7 +64,7 @@ module wal_env {
     WalGen_init,
     fs' = FS_EMPTY,
     gh' = { frames: Map(), ntxn: 0, committed: Set(0), acked: Set(), rolled: Set(), errored: Set(),
-            tpages: Map(), bf_upto: 0, lost_acked: false, rolled_recovered: false,
+            tpages: Map(), bf_upto: 0, bf_seq: 0, lost_acked: false, rolled_recovered: false,
             torn_accepted: false, ack_with_lost: false, ck_owner: "",
             ck_kind: CoordinationCheckpointGuardKind_Read0 },
     drv' = CONNS.mapBy(_ => IDLE),
@@ -183,15 +183,17 @@ module wal_env {
   action Ckpt_start(c: str, m: CheckpointMode): bool = all {
     drv.get(c).ph == "idle", Pager_checkpoint_phase_start(c, m), fs' = fs, gh' = gh, drv' = drv,
   }
-  // DetermineResult and Finalize of the WAL. restart_log runs in DetermineResult: the
-  // backfilled frames are then no longer in the WAL.
   action Ckpt_step(c: str): bool = all {
-    Pager_checkpoint_phase_checkpoint(c), fs' = fs, drv' = drv,
-    gh' = if (CheckpointState_is_DetermineResult(WalFile_ongoing_checkpoint.get(c).state)
-              and CheckpointMode_is_Restart(ckpt_mode(c))) gh.with("bf_upto", 0) else gh,
+    Pager_checkpoint_phase_checkpoint(c), fs' = fs, gh' = gh, drv' = drv,
   }
   action Ckpt_sync_db(c: str): bool = all {
     Pager_checkpoint_phase_sync_db_file(c), fs' = fs, gh' = gh, drv' = drv,
+  }
+  action Ckpt_read_db_identity(c: str): bool = all {
+    Pager_checkpoint_phase_read_db_identity(c), fs' = fs, gh' = gh, drv' = drv,
+  }
+  action Ckpt_sync_backfill_proof(c: str): bool = all {
+    Pager_checkpoint_phase_sync_backfill_proof(c), fs' = fs, gh' = gh, drv' = drv,
   }
   action Ckpt_publish(c: str): bool = all {
     Pager_checkpoint_phase_publish_backfill(c), fs' = fs, gh' = gh, drv' = drv,
@@ -207,7 +209,10 @@ module wal_env {
   action Env_io_ok(c: str): bool = all {
     io.get(c).st == "pending", WalGen_set_io(c, io.get(c).with("st", "ok")),
     fs' = if (io.get(c).op == "backfill") backfill(c) else fs_io_ok(fs, io.get(c)),
-    gh' = if (io.get(c).op == "backfill") gh.with("bf_upto", WalFile_ongoing_checkpoint.get(c).max_frame) else gh,
+    gh' = if (io.get(c).op == "backfill")
+            gh.with("bf_upto", WalFile_ongoing_checkpoint.get(c).max_frame)
+              .with("bf_seq", WalHeader_checkpoint_seq)
+          else gh,
     drv' = drv,
   }
   // The "backfill" I/O (wal.rs checkpoint_backfill_batch) copies the frames
@@ -285,7 +290,8 @@ module wal_env {
       Drv_write_result(c), Drv_append(c, p, b), Env_pwrite_err(c), Env_complete_sync_ok(c),
       Env_complete_sync_err(c), Drv_commit(c), Drv_rollback(c), Drv_end_write(c),
       Ckpt_start(c, m),
-      Ckpt_step(c), Ckpt_sync_db(c), Ckpt_publish(c), Ckpt_finalize(c), Ckpt_cleanup(c),
+      Ckpt_step(c), Ckpt_sync_db(c), Ckpt_read_db_identity(c), Ckpt_sync_backfill_proof(c),
+      Ckpt_publish(c), Ckpt_finalize(c), Ckpt_cleanup(c),
       Env_io_ok(c), Env_io_err(c), Env_crash,
     }
   }

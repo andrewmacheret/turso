@@ -1274,7 +1274,6 @@ struct PagerCheckpointState {
 
 #[derive(Clone, Debug)]
 struct PendingCheckpointDbIdentityRead {
-    max_frame: u64,
     header_buf: Arc<Buffer>,
     bytes_read: Arc<AtomicUsize>,
     read_page: bool,
@@ -1305,6 +1304,9 @@ enum CheckpointPhase {
     /// Read the synced database header before installing the durable backfill proof.
     ReadDbIdentity {
         clear_page_cache: bool,
+        /// The backfill that the durable proof covers.
+        #[quint(payload)]
+        max_frame: u64,
         read: PendingCheckpointDbIdentityRead,
     },
     /// Wait for backend-specific durable proof sync to finish before publishing nbackfills.
@@ -5214,7 +5216,8 @@ impl Pager {
         {
             return CheckpointPhase::ReadDbIdentity {
                 clear_page_cache,
-                read: self.new_db_identity_read(result.wal_total_backfilled),
+                max_frame: result.wal_total_backfilled,
+                read: self.new_db_identity_read(),
             };
         }
         if matches!(mode, CheckpointMode::Truncate { .. }) {
@@ -5226,7 +5229,7 @@ impl Pager {
 
     /// The pending read of the database identity for a backfill up to `max_frame`.
     #[quint(opaque)]
-    fn new_db_identity_read(&self, max_frame: u64) -> PendingCheckpointDbIdentityRead {
+    fn new_db_identity_read(&self) -> PendingCheckpointDbIdentityRead {
         // if we are using a custom codec, then we might have to read the whole page 1 so that
         // it can be decoded. Otherwise reading the header is enough.
         let read_page = self.io_ctx.read().has_codec_transform();
@@ -5236,7 +5239,6 @@ impl Pager {
             PageSize::MIN as usize
         };
         PendingCheckpointDbIdentityRead {
-            max_frame,
             header_buf: Arc::new(Buffer::new_temporary(read_size)),
             bytes_read: Arc::new(AtomicUsize::new(usize::MAX)),
             read_page,
@@ -5322,8 +5324,9 @@ impl Pager {
                 }
                 CheckpointPhase::ReadDbIdentity {
                     clear_page_cache,
+                    max_frame,
                     read,
-                } => self.checkpoint_phase_read_db_identity(wal, clear_page_cache, read),
+                } => self.checkpoint_phase_read_db_identity(wal, clear_page_cache, max_frame, read),
                 CheckpointPhase::SyncBackfillProof {
                     clear_page_cache,
                     max_frame,
@@ -5554,12 +5557,54 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::ReadDbIdentity. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::ReadDbIdentity { clear_page_cache, max_frame, read } = self.checkpoint_state.read().phase.clone()",
+        args(wal = "self.wal", clear_page_cache = "false", max_frame = "0")
+    )]
     fn checkpoint_phase_read_db_identity(
         &self,
         wal: &Arc<dyn Wal>,
         clear_page_cache: bool,
+        max_frame: u64,
         mut read: PendingCheckpointDbIdentityRead,
     ) -> IOResultOr<Option<CheckpointResult>> {
+        if let Some(c) = self.read_db_identity(&mut read)? {
+            self.checkpoint_state.write().phase = CheckpointPhase::ReadDbIdentity {
+                clear_page_cache,
+                max_frame,
+                read,
+            };
+            io_yield_one!(c);
+        }
+        let (db_size_pages, db_header_crc32c) = self.db_identity(&read)?;
+        if let Some(c) = wal.install_durable_backfill_proof(
+            max_frame,
+            db_size_pages,
+            db_header_crc32c,
+            self.get_sync_type(),
+        )? {
+            self.checkpoint_state.write().phase = CheckpointPhase::SyncBackfillProof {
+                clear_page_cache,
+                max_frame,
+            };
+            io_yield_one!(c);
+        }
+        self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
+            clear_page_cache,
+            max_frame,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// Reads the database header for the backfill proof. It returns the completion to wait for,
+    /// or None when the read finished without an error.
+    #[quint(io = "read", io_file = "db", io_poll)]
+    fn read_db_identity(
+        &self,
+        read: &mut PendingCheckpointDbIdentityRead,
+    ) -> Result<Option<Completion>> {
         if read.completion.is_none() {
             let header_buf = read.header_buf.clone();
             let bytes_read = read.bytes_read.clone();
@@ -5578,11 +5623,7 @@ impl Pager {
                 self.db_file.read_header(completion)?
             };
             read.completion = Some(c.clone());
-            self.checkpoint_state.write().phase = CheckpointPhase::ReadDbIdentity {
-                clear_page_cache,
-                read,
-            };
-            io_yield_one!(c);
+            return Ok(Some(c));
         }
 
         let completion = read
@@ -5590,7 +5631,7 @@ impl Pager {
             .as_ref()
             .expect("database identity read completion should be set");
         if !completion.finished() {
-            io_yield_one!(completion.clone());
+            return Ok(Some(completion.clone()));
         }
         if !completion.succeeded() {
             return Err(completion
@@ -5598,6 +5639,12 @@ impl Pager {
                 .expect("finished database identity read should have an error")
                 .into());
         }
+        Ok(None)
+    }
+
+    /// The database size in pages and the header checksum from the finished read.
+    #[quint(opaque)]
+    fn db_identity(&self, read: &PendingCheckpointDbIdentityRead) -> Result<(u32, u32)> {
         let bytes_read = read.bytes_read.load(Ordering::Acquire);
         turso_assert!(
             bytes_read != usize::MAX,
@@ -5614,33 +5661,21 @@ impl Pager {
         if bytes_read < DatabaseHeader::SIZE {
             return Err(LimboError::Corrupt(
                 "database header unreadable after checkpoint sync".into(),
-            )
-            .into());
+            ));
         }
-        let (db_size_pages, db_header_crc32c) = super::wal::database_identity_from_header_bytes(
+        super::wal::database_identity_from_header_bytes(
             &read.header_buf.as_slice()[..DatabaseHeader::SIZE],
-        )?;
-        if let Some(c) = wal.install_durable_backfill_proof(
-            read.max_frame,
-            db_size_pages,
-            db_header_crc32c,
-            self.get_sync_type(),
-        )? {
-            self.checkpoint_state.write().phase = CheckpointPhase::SyncBackfillProof {
-                clear_page_cache,
-                max_frame: read.max_frame,
-            };
-            io_yield_one!(c);
-        }
-        self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
-            clear_page_cache,
-            max_frame: read.max_frame,
-        };
-        Ok(IOResult::Done(None))
+        )
     }
 
     /// One step of checkpoint_inner in CheckpointPhase::SyncBackfillProof. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::SyncBackfillProof { clear_page_cache, max_frame } = self.checkpoint_state.read().phase.clone()",
+        args(clear_page_cache = "false", max_frame = "0")
+    )]
     fn checkpoint_phase_sync_backfill_proof(
         &self,
         clear_page_cache: bool,

@@ -1039,6 +1039,7 @@ impl WalCoordination for InProcessWalCoordination {
             .store(max_frame, Ordering::Release);
     }
 
+    #[quint(inline)]
     fn install_durable_backfill_proof(
         &self,
         _max_frame: u64,
@@ -4353,6 +4354,7 @@ impl Wal for WalFile {
         )
     }
 
+    #[quint(inline)]
     fn install_durable_backfill_proof(
         &self,
         max_frame: u64,

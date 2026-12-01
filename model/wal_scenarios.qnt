@@ -16,6 +16,7 @@ module wal_scenarios {
       Drv_write_result("c0"), Drv_append("c0", p, b), Env_complete_sync_ok("c0"),
       Drv_commit("c0"), Drv_end_write("c0"),
       Ckpt_start("c1", CheckpointMode_Restart), Env_io_ok("c1"), Ckpt_step("c1"), Ckpt_sync_db("c1"),
+      Ckpt_read_db_identity("c1"), Ckpt_sync_backfill_proof("c1"),
       Ckpt_finalize("c1"), Ckpt_cleanup("c1"), Env_io_err("c1"),
       all { WalHeader_checkpoint_seq > 0, gh.acked.size() > 0, Env_crash },
     }
@@ -30,7 +31,8 @@ module wal_scenarios {
       Drv_commit("c0"), Drv_end_write("c0"),
       all { WalSharedMetadata_max_frame > 0, Ckpt_start("c1", CheckpointMode_Passive) },
       Env_io_ok("c1"), Ckpt_step("c1"),
-      Ckpt_sync_db("c1"), Ckpt_publish("c1"), Ckpt_finalize("c1"), Ckpt_cleanup("c1"),
+      Ckpt_sync_db("c1"), Ckpt_read_db_identity("c1"), Ckpt_sync_backfill_proof("c1"),
+      Ckpt_publish("c1"), Ckpt_finalize("c1"), Ckpt_cleanup("c1"),
     }
   }
   // A PASSIVE checkpoint backfilled frames and ended. A violation is the witness.

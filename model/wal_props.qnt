@@ -20,10 +20,14 @@ module wal_props {
   val ReaderSeesSnapshot = readers.forall(c =>
     window(c).forall(f => drv.get(c).snap.union(own(c)).contains(frame(f).txn)))
 
+  // The last backfilled frame of the current WAL generation. A RESTART checkpoint starts a
+  // new generation (restart_log increments checkpoint_seq), which holds no backfilled frames.
+  val bf_upto_now = if (gh.bf_seq == WalHeader_checkpoint_seq) gh.bf_upto else 0
+
   // A checkpoint never backfills past the smallest active read mark: the DB file that a
   // reader also reads holds only transactions of its snapshot.
   val CkptBelowReadMarks = readers.forall(c =>
-    gh.bf_upto <= WalFile_max_frame.get(c) and
+    bf_upto_now <= WalFile_max_frame.get(c) and
     PAGES.forall(p => drv.get(c).snap.contains(db_page(p))))
 
   // A commit that was reported durable survives every crash. In this model sync mode is
@@ -49,7 +53,7 @@ module wal_props {
   val WitSyncErr = gh.errored.size() > 0
   val WitPassiveBackfill = WalSharedMetadata_nbackfills > 0
   val WitRestart = WalHeader_checkpoint_seq > 0
-  val WitCrashAfterAck = gh.acked.size() > 0 and fs.cache == fs.durable and gh.bf_upto == 0
+  val WitCrashAfterAck = gh.acked.size() > 0 and fs.cache == fs.durable and bf_upto_now == 0
 
   val All = and { CodeAssertsHold, ReaderSeesSnapshot, CkptBelowReadMarks, AckedSurvivesCrash,
                   RollbackDiscards, NoAckAfterSyncErr, RecoveryRejectsTorn }

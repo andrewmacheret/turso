@@ -3159,6 +3159,14 @@ impl<'a> Ex<'a> {
                 self.pmatch_ctor(p, v, &ctor, sub.as_ref())
             }
             Pat::Tuple(t) => {
+                // Each element of an opaque tuple is opaque.
+                let opaque_elems;
+                let v = if matches!(v, Val::Opaque) {
+                    opaque_elems = Val::Tuple(vec![Val::Opaque; t.elems.len()]);
+                    &opaque_elems
+                } else {
+                    v
+                };
                 let Val::Tuple(vs) = v else {
                     if t.elems.is_empty() {
                         return vec![(p, Some(vec![]))];
