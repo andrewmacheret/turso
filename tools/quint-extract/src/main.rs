@@ -4237,7 +4237,7 @@ fn main() {
     }
     let _ = writeln!(out, "\n  action WalGen_init: bool = all {{");
     let _ = writeln!(out, "    WalGen_ok' = true,");
-    for l in inits {
+    for l in &inits {
         let _ = writeln!(out, "{l}");
     }
     for (rn, _, d, pc) in &ret_vars {
@@ -4247,6 +4247,35 @@ fn main() {
             d.clone()
         };
         let _ = writeln!(out, "    {rn}' = {v},");
+    }
+    let _ = writeln!(out, "  }}\n");
+    // A crash restarts the process: every variable gets its initial value, except the
+    // shared variables, which recovery rebuilds from the files. The environment gives their
+    // recovered values. The assertion flag keeps its value.
+    let shared: Vec<(&String, &VarInfo)> = vars
+        .iter()
+        .filter(|(vn, vi)| !vi.per_conn && vn.as_str() != "io")
+        .collect();
+    let params: Vec<String> = shared
+        .iter()
+        .map(|(vn, vi)| format!("x_{vn}: {}", vi.qty))
+        .collect();
+    let _ = writeln!(
+        out,
+        "  action WalGen_crash_reset({}): bool = all {{",
+        params.join(", ")
+    );
+    let _ = writeln!(out, "    WalGen_ok' = WalGen_ok,");
+    for l in &inits {
+        let vn = l.trim_start().split('\'').next().unwrap_or_default();
+        if shared.iter().any(|(sn, _)| sn.as_str() == vn) {
+            let _ = writeln!(out, "    {vn}' = x_{vn},");
+        } else {
+            let _ = writeln!(out, "{l}");
+        }
+    }
+    for (rn, ..) in &ret_vars {
+        let _ = writeln!(out, "    {rn}' = {rn},");
     }
     let _ = writeln!(out, "  }}\n");
     let _ = writeln!(out, "  action WalGen_unchanged: bool = all {{");

@@ -149,6 +149,37 @@ module wal_gen {
     WalFile_restart_log_ret' = CONNS.mapBy(_ => { tag: "None", v: 0 }),
   }
 
+  action WalGen_crash_reset(x_WalHeader_checkpoint_seq: int, x_WalSharedMetadata_initialized: bool, x_WalSharedMetadata_max_frame: int, x_WalSharedMetadata_nbackfills: int, x_WalSharedMetadata_transaction_count: int, x_WalSharedRuntime_checkpoint_lock: int, x_WalSharedRuntime_read_locks: int -> int, x_WalSharedRuntime_write_lock: int): bool = all {
+    WalGen_ok' = WalGen_ok,
+    Pager_checkpoint_state' = CONNS.mapBy(_ => { phase: CheckpointPhase_NotCheckpointing, result: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } }, mode: { tag: "None", v: CheckpointMode_Passive }, lock_source: CheckpointLockSource_Acquire }),
+    Pager_commit_info' = CONNS.mapBy(_ => { state: CommitState_PrepareWal, prepared_frames: List() }),
+    Pager_dirty_pages' = CONNS.mapBy(_ => Set()),
+    WalFile_checkpoint_guard' = CONNS.mapBy(_ => { tag: "None", v: CheckpointLocks_Writer }),
+    WalFile_checkpoint_seq' = CONNS.mapBy(_ => 0),
+    WalFile_dirty' = CONNS.mapBy(_ => false),
+    WalFile_max_frame' = CONNS.mapBy(_ => 0),
+    WalFile_max_frame_read_lock_index' = CONNS.mapBy(_ => WalFile_max_frame_read_lock_index_INIT),
+    WalFile_min_frame' = CONNS.mapBy(_ => 0),
+    WalFile_ongoing_checkpoint' = CONNS.mapBy(_ => { min_frame: 0, max_frame: 0, state: CheckpointState_Start }),
+    WalFile_transaction_count' = CONNS.mapBy(_ => 0),
+    WalFile_write_lock_held' = CONNS.mapBy(_ => false),
+    WalHeader_checkpoint_seq' = x_WalHeader_checkpoint_seq,
+    WalSharedMetadata_initialized' = x_WalSharedMetadata_initialized,
+    WalSharedMetadata_max_frame' = x_WalSharedMetadata_max_frame,
+    WalSharedMetadata_nbackfills' = x_WalSharedMetadata_nbackfills,
+    WalSharedMetadata_transaction_count' = x_WalSharedMetadata_transaction_count,
+    WalSharedRuntime_checkpoint_lock' = x_WalSharedRuntime_checkpoint_lock,
+    WalSharedRuntime_read_locks' = x_WalSharedRuntime_read_locks,
+    WalSharedRuntime_write_lock' = x_WalSharedRuntime_write_lock,
+    io' = CONNS.mapBy(_ => IO_NONE),
+    InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+    WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+    WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+    WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+    WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+    WalFile_restart_log_ret' = WalFile_restart_log_ret,
+  }
+
   action WalGen_unchanged: bool = all {
     WalGen_ok' = WalGen_ok,
     Pager_checkpoint_state' = Pager_checkpoint_state,

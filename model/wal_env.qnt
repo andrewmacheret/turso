@@ -268,9 +268,8 @@ module wal_env {
   }
 
   // ---- crash and recovery ----
-  // The fs keeps any subset of the dirty slots (fs_crash). Recovery rebuilds the shared WAL
-  // state from the valid prefix (build_shared_wal; the reset values below are not checked
-  // line by line).
+  // The fs keeps any subset of the dirty slots (fs_crash). The process restarts: all state
+  // gets its initial value, except the shared WAL state that recovery rebuilds.
   action Env_crash: bool = {
     nondet keep = fs.dirty.powerset().oneOf()
     val s = fs_crash(fs, keep)
@@ -279,36 +278,8 @@ module wal_env {
     val pv = PAGES.mapBy(p => page_after(s.durable, gh.frames, lc, p))
     val ctx = 1.to(lc).map(f => gh.frames.get(wal_wid(s.durable, f)).txn)
     all {
-      WalGen_ok' = WalGen_ok,
-      Pager_checkpoint_state' = CONNS.mapBy(_ => { phase: CheckpointPhase_NotCheckpointing,
-        result: { tag: "None", v: CheckpointResult_NONE }, mode: { tag: "None", v: CheckpointMode_Passive },
-        lock_source: CheckpointLockSource_Acquire }),
-      io' = CONNS.mapBy(_ => IO_NONE),
-      Pager_commit_info' = CONNS.mapBy(_ => { state: CommitState_PrepareWal, prepared_frames: List() }),
-      Pager_dirty_pages' = CONNS.mapBy(_ => Set()),
-      WalSharedMetadata_initialized' = lc > 0,
-      WalFile_checkpoint_guard' = CONNS.mapBy(_ => { tag: "None", v: CheckpointLocks_Writer }),
-      WalFile_checkpoint_seq' = CONNS.mapBy(_ => 0),
-      WalFile_dirty' = CONNS.mapBy(_ => false),
-      WalFile_max_frame' = CONNS.mapBy(_ => 0),
-      WalFile_max_frame_read_lock_index' = CONNS.mapBy(_ => 18446744073709551615),
-      WalFile_min_frame' = CONNS.mapBy(_ => 0),
-      WalFile_ongoing_checkpoint' = CONNS.mapBy(_ => { min_frame: 0, max_frame: 0, state: CheckpointState_Start }),
-      WalFile_transaction_count' = CONNS.mapBy(_ => 0),
-      WalFile_write_lock_held' = CONNS.mapBy(_ => false),
-      WalHeader_checkpoint_seq' = hd2,
-      WalSharedMetadata_max_frame' = lc,
-      WalSharedMetadata_nbackfills' = 0,
-      WalSharedMetadata_transaction_count' = 0,
-      WalSharedRuntime_checkpoint_lock' = 0,
-      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks_INIT,
-      WalSharedRuntime_write_lock' = 0,
-      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
-      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
-      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
-      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
-      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
-      WalFile_restart_log_ret' = WalFile_restart_log_ret,
+      // Recovery (build_shared_wal) rebuilds the shared WAL state from the valid prefix.
+      WalGen_crash_reset(hd2, lc > 0, lc, 0, 0, 0, WalSharedRuntime_read_locks_INIT, 0),
       fs' = s,
       gh' = gh.with("lost_acked", gh.lost_acked or
                       gh.acked.exists(t => gh.tpages.get(t).exists(p => pv.get(p) < t)))
