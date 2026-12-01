@@ -331,9 +331,24 @@ fn translate_statement(
         && !program.flags.is_subprogram()
     {
         match &stmt {
-            ast::Stmt::Insert { .. } => Some("rows inserted"),
-            ast::Stmt::Update { .. } => Some("rows updated"),
-            ast::Stmt::Delete { .. } => Some("rows deleted"),
+            ast::Stmt::Insert {
+                with: _with,
+                or_conflict: _or_conflict,
+                tbl_name: _tbl_name,
+                columns: _columns,
+                body: _body,
+                returning: _returning,
+                overriding_system_value: _overriding_system_value,
+            } => Some("rows inserted"),
+            ast::Stmt::Update(_) => Some("rows updated"),
+            ast::Stmt::Delete {
+                with: _with,
+                tbl_name: _tbl_name,
+                indexed: _indexed,
+                where_clause: _where_clause,
+                returning: _returning,
+                truncate: _truncate,
+            } => Some("rows deleted"),
             _ => None,
         }
     } else {
@@ -772,7 +787,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Rollback { .. } => "rollback",
         ast::Stmt::Savepoint { .. } => "savepoint",
         ast::Stmt::Select { .. } => "select",
-        ast::Stmt::Update { .. } => "update",
+        ast::Stmt::Update(_) => "update",
         ast::Stmt::Vacuum { .. } => "vacuum",
         ast::Stmt::Optimize { .. } => "optimize",
         ast::Stmt::CreateSequence { .. } => "create_sequence",

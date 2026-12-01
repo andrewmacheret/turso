@@ -3434,7 +3434,11 @@ fn apply_expr_for_column_rename(
                     resolver,
                 )?;
             }
-            ast::Expr::InSelect { rhs, .. } => {
+            ast::Expr::InSelect {
+                rhs,
+                lhs: _lhs,
+                not: _not,
+            } => {
                 apply_select_for_column_rename(
                     mode,
                     rhs,
@@ -4807,7 +4811,11 @@ fn validate_expr_column_refs_after_drop(
                 altered_database_id,
             );
         }
-        ast::Expr::InSelect { lhs, rhs, .. } => {
+        ast::Expr::InSelect {
+            lhs,
+            rhs,
+            not: _not,
+        } => {
             let lhs_bad = validate_expr_column_refs_after_drop(
                 lhs,
                 visible_columns,
@@ -4871,7 +4879,11 @@ fn validate_expr_column_refs_after_drop(
                 )?;
                 Ok(WalkControl::SkipChildren)
             }
-            ast::Expr::InSelect { lhs, rhs, .. } => {
+            ast::Expr::InSelect {
+                lhs,
+                rhs,
+                not: _not,
+            } => {
                 bad = validate_expr_column_refs_after_drop(
                     lhs,
                     visible_columns,

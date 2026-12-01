@@ -1094,10 +1094,16 @@ fn read_column_pair(
     match (left.as_ref(), right.as_ref()) {
         (
             inner @ Expr::Column {
-                table: inner_table, ..
+                table: inner_table,
+                database: _inner_database,
+                column: _inner_column,
+                is_rowid_alias: _inner_is_rowid_alias,
             },
             outer @ Expr::Column {
-                table: outer_table, ..
+                table: outer_table,
+                database: _outer_database,
+                column: _outer_column,
+                is_rowid_alias: _outer_is_rowid_alias,
             },
         ) if inner_table_ids.contains(inner_table) && outer_table_ids.contains(outer_table) => {
             Some(ColumnPair {
@@ -1108,10 +1114,16 @@ fn read_column_pair(
         }
         (
             outer @ Expr::Column {
-                table: outer_table, ..
+                table: outer_table,
+                database: _outer_database,
+                column: _outer_column,
+                is_rowid_alias: _outer_is_rowid_alias,
             },
             inner @ Expr::Column {
-                table: inner_table, ..
+                table: inner_table,
+                database: _inner_database,
+                column: _inner_column,
+                is_rowid_alias: _inner_is_rowid_alias,
             },
         ) if outer_table_ids.contains(outer_table) && inner_table_ids.contains(inner_table) => {
             Some(ColumnPair {
