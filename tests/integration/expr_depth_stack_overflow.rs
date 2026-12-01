@@ -364,8 +364,8 @@ fn planned_nesting_at_the_limit_completes() {
     }
 }
 
-/// A separate test, because 500 windows take long to plan in a debug build,
-/// and separate tests run in parallel.
+/// A separate test, because the windows at the nesting limit take the longest
+/// to plan in a debug build, and separate tests run in parallel.
 #[test]
 fn windows_at_the_query_nesting_limit_complete() {
     let windows = PLANNED_NESTINGS
@@ -597,8 +597,8 @@ fn on_worker_thread(f: impl FnOnce() + Send + 'static) {
 /// A server prepares each statement on a small thread stack, so the stack that
 /// one level of nested FROM subqueries uses must stay small. Each level is
 /// `SELECT * FROM (<inner>) UNION ALL SELECT 1`. At the nesting limit, a debug
-/// build needs about 4.3 MiB of stack (4,456,359 bytes measured on macOS arm64),
-/// so 6 MiB leaves room.
+/// build needs about 1.6 MiB of stack (measured on Linux x86_64), so 6 MiB
+/// leaves room.
 #[test]
 fn nested_from_subqueries_prepare_on_a_small_stack() {
     let mut sql = "SELECT 1".to_string();
@@ -613,8 +613,8 @@ fn nested_from_subqueries_prepare_on_a_small_stack() {
 /// Like [nested_from_subqueries_prepare_on_a_small_stack], for a subquery
 /// that follows a JOIN, which the planner and the parser handle on another
 /// path. Each level is `SELECT * FROM (SELECT 1) JOIN (<inner>)`. At the
-/// nesting limit, a debug build needs about 4.1 MiB of stack (4,267,767 bytes
-/// measured on macOS arm64).
+/// nesting limit, a debug build needs about 1.5 MiB of stack (measured on
+/// Linux x86_64).
 #[test]
 fn nested_joined_subqueries_prepare_on_a_small_stack() {
     let mut sql = "SELECT 1".to_string();

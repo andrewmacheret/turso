@@ -11,8 +11,10 @@ use strum_macros::{EnumIter, EnumString};
 /// Maximum nesting depth of queries: subqueries in a FROM clause or in an
 /// expression, CTE bodies, and parenthesized FROM terms. SQLite has no such
 /// limit. The parser, the planner and the code generator recurse one time for
-/// each level, so this limit bounds their stack use.
-pub const MAX_QUERY_DEPTH: usize = 500;
+/// each level, so this limit bounds their stack use. A query at this limit
+/// compiles in less than 1 MiB of stack in a release build, also on aarch64.
+/// Thus it fits in the 2 MiB stack of a thread that Rust starts.
+pub const MAX_QUERY_DEPTH: usize = 200;
 
 /// The message of the error for a query nested deeper than [`MAX_QUERY_DEPTH`].
 /// The parser gives it for nesting in the SQL text, and the planner for

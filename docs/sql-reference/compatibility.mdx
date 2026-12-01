@@ -31,14 +31,15 @@ These features extend Turso beyond SQLite compatibility:
 ## Limits
 
 Turso stops a statement with an error when the statement goes past one of these
-limits. Where SQLite has the same limit, Turso uses the same value and the same
-message.
+limits. Where SQLite has the same limit, Turso uses the same message. Some
+limits are lower than in SQLite, so that a statement at the limits runs in the
+2 MiB stack of a thread that Rust starts.
 
 | Limit | Turso | SQLite | Error |
 |-------|-------|--------|-------|
 | Depth of an expression | 100 | 1000 | `Expression tree is too large (maximum depth 100)` |
 | Terms in a compound `SELECT` | 500 | 500 | `too many terms in compound SELECT` |
-| Depth of nested queries | 500 | No limit | `Query is nested too deeply (maximum depth 500)` |
+| Depth of nested queries | 200 | No limit | `Query is nested too deeply (maximum depth 200)` |
 | Levels of triggers and foreign key actions | 1000 | 1000 | `too many levels of trigger recursion` |
 
 A `VALUES` list with many rows is one term. SQLite does not count the terms of
