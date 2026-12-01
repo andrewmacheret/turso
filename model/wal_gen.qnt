@@ -1890,6 +1890,226 @@ module wal_gen {
     }
   }
 
+  // from core/storage/pager.rs:4719 (Pager::commit_wal_failed)
+  action Pager_commit_wal_failed(c: str): bool = {
+    val t0 = Pager_commit_info.get(c).with("state", CommitState_PrepareWal)
+    val t1 = List()
+    val t2 = t0.with("prepared_frames", t1)
+    all {
+      io.get(c).st == "err",
+      WalGen_ok' = (WalGen_ok),
+      Pager_checkpoint_state' = Pager_checkpoint_state,
+      Pager_commit_info' = Pager_commit_info.set(c, t2),
+      Pager_dirty_pages' = Pager_dirty_pages,
+      WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
+      WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
+      WalFile_dirty' = WalFile_dirty,
+      WalFile_max_frame' = WalFile_max_frame,
+      WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
+      WalFile_min_frame' = WalFile_min_frame,
+      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint,
+      WalFile_transaction_count' = WalFile_transaction_count,
+      WalFile_write_lock_held' = WalFile_write_lock_held,
+      WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
+      WalSharedMetadata_initialized' = WalSharedMetadata_initialized,
+      WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
+      WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
+      WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
+      WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
+      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
+      WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
+      io' = io.set(c, IO_NONE),
+      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+      WalFile_restart_log_ret' = WalFile_restart_log_ret,
+    }
+  }
+
+  // from core/storage/pager.rs:4724 (Pager::commit_wal_end)
+  action Pager_commit_wal_end(c: str): bool = {
+    val t0 = Pager_commit_info.get(c).with("state", CommitState_PrepareWal)
+    val t1 = List()
+    val t2 = t0.with("prepared_frames", t1)
+    all {
+      WalGen_ok' = (WalGen_ok),
+      Pager_checkpoint_state' = Pager_checkpoint_state,
+      Pager_commit_info' = Pager_commit_info.set(c, t2),
+      Pager_dirty_pages' = Pager_dirty_pages,
+      WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
+      WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
+      WalFile_dirty' = WalFile_dirty,
+      WalFile_max_frame' = WalFile_max_frame,
+      WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
+      WalFile_min_frame' = WalFile_min_frame,
+      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint,
+      WalFile_transaction_count' = WalFile_transaction_count,
+      WalFile_write_lock_held' = WalFile_write_lock_held,
+      WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
+      WalSharedMetadata_initialized' = WalSharedMetadata_initialized,
+      WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
+      WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
+      WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
+      WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
+      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
+      WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
+      io' = io,
+      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+      WalFile_restart_log_ret' = WalFile_restart_log_ret,
+    }
+  }
+
+  // from core/storage/pager.rs:4829 (Pager::commit_phase_get_db_size)
+  action Pager_commit_phase_get_db_size(c: str): bool = {
+    nondet nd0 = oneOf(Set(true, false))
+    val t0 = CommitState_is_GetDbSize(Pager_commit_info.get(c).state)
+    val t1 = Pager_commit_info.get(c).with("state", CommitState_ScanAndIssueReads)
+    val t2 = not(nd0)
+    val t3 = or { nd0, t2 }
+    val t4 = if (nd0) t1 else Pager_commit_info.get(c)
+    val t5 = if (nd0) { tag: "Ok", v: { tag: "None", v: 0 } } else { tag: "Err", v: { tag: "None", v: 0 } }
+    all {
+      io_ready(io.get(c)),
+      not(not(t0)),
+      WalGen_ok' = (WalGen_ok),
+      Pager_checkpoint_state' = Pager_checkpoint_state,
+      Pager_commit_info' = Pager_commit_info.set(c, t4),
+      Pager_dirty_pages' = Pager_dirty_pages,
+      WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
+      WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
+      WalFile_dirty' = WalFile_dirty,
+      WalFile_max_frame' = WalFile_max_frame,
+      WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
+      WalFile_min_frame' = WalFile_min_frame,
+      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint,
+      WalFile_transaction_count' = WalFile_transaction_count,
+      WalFile_write_lock_held' = WalFile_write_lock_held,
+      WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
+      WalSharedMetadata_initialized' = WalSharedMetadata_initialized,
+      WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
+      WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
+      WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
+      WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
+      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
+      WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
+      io' = io.set(c, if (t5.tag == "Ok") IO_NONE else IO_ERR),
+      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+      WalFile_restart_log_ret' = WalFile_restart_log_ret,
+    }
+  }
+
+  // from core/storage/pager.rs:4849 (Pager::commit_phase_scan_and_issue_reads)
+  action Pager_commit_phase_scan_and_issue_reads(c: str): bool = {
+    nondet nd0 = oneOf(Set(true, false))
+    nondet nd1 = oneOf(Set(true, false))
+    val t0 = CommitState_is_ScanAndIssueReads(Pager_commit_info.get(c).state)
+    val t1 = (Pager_dirty_pages.get(c).size() == 0)
+    val t2 = Pager_commit_info.get(c).with("state", CommitState_WaitSync)
+    val t3 = and { not(t1), not(nd0) }
+    val t4 = or { t1, t3 }
+    val t5 = if (t1) t2 else Pager_commit_info.get(c)
+    val t6 = if (t1) { tag: "Ok", v: { tag: "None", v: 0 } } else { tag: "Err", v: { tag: "None", v: 0 } }
+    val t7 = CommitState_WaitBatchedReads(Pager_dirty_pages.get(c).size())
+    val t8 = Pager_commit_info.get(c).with("state", t7)
+    val t9 = and { not(t1), nd0, nd1 }
+    val t10 = or { t4, t9 }
+    val t11 = if (t4) t5 else t8
+    val t12 = CommitState_PrepareFrames(Pager_dirty_pages.get(c).size())
+    val t13 = Pager_commit_info.get(c).with("state", t12)
+    val t14 = and { not(t1), nd0, not(nd1) }
+    val t15 = or { t4, t9, t14 }
+    val t16 = if (t4) t5 else if (t9) t8 else t13
+    val t17 = if (t4) t6 else if (t9) { tag: "Ok", v: { tag: "None", v: t6.v.v } } else { tag: "Ok", v: { tag: "None", v: t6.v.v } }
+    all {
+      io_ready(io.get(c)),
+      not(not(t0)),
+      WalGen_ok' = (WalGen_ok),
+      Pager_checkpoint_state' = Pager_checkpoint_state,
+      Pager_commit_info' = Pager_commit_info.set(c, t16),
+      Pager_dirty_pages' = Pager_dirty_pages,
+      WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
+      WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
+      WalFile_dirty' = WalFile_dirty,
+      WalFile_max_frame' = WalFile_max_frame,
+      WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
+      WalFile_min_frame' = WalFile_min_frame,
+      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint,
+      WalFile_transaction_count' = WalFile_transaction_count,
+      WalFile_write_lock_held' = WalFile_write_lock_held,
+      WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
+      WalSharedMetadata_initialized' = WalSharedMetadata_initialized,
+      WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
+      WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
+      WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
+      WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
+      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
+      WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
+      io' = io.set(c, if (t17.tag == "Ok") IO_NONE else IO_ERR),
+      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+      WalFile_restart_log_ret' = WalFile_restart_log_ret,
+    }
+  }
+
+  // from core/storage/pager.rs:4917 (Pager::commit_phase_wait_batched_reads)
+  action Pager_commit_phase_wait_batched_reads(c: str): bool = {
+    val t0 = CommitState_is_WaitBatchedReads(Pager_commit_info.get(c).state)
+    val t1 = (io.get(c).op == "read" and io.get(c).st == "ok")
+    val t2 = (and { t0, not(t1) }) implies ((IO_NONE.st == "none"))
+    val t3 = { op: "read", file: "db", arg: 0, pages: Set(), st: "pending" }
+    val t4 = CommitState_PrepareFrames(CommitState_WaitBatchedReads_0(Pager_commit_info.get(c).state))
+    val t5 = Pager_commit_info.get(c).with("state", t4)
+    val t6 = not(t1)
+    val t7 = or { t1, t6 }
+    val t8 = if (t1) t5 else Pager_commit_info.get(c)
+    val t9 = if (t1) IO_NONE else t3
+    all {
+      io_ready(io.get(c)),
+      not(not(t0)),
+      WalGen_ok' = (WalGen_ok and t2),
+      Pager_checkpoint_state' = Pager_checkpoint_state,
+      Pager_commit_info' = Pager_commit_info.set(c, t8),
+      Pager_dirty_pages' = Pager_dirty_pages,
+      WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
+      WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
+      WalFile_dirty' = WalFile_dirty,
+      WalFile_max_frame' = WalFile_max_frame,
+      WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
+      WalFile_min_frame' = WalFile_min_frame,
+      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint,
+      WalFile_transaction_count' = WalFile_transaction_count,
+      WalFile_write_lock_held' = WalFile_write_lock_held,
+      WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
+      WalSharedMetadata_initialized' = WalSharedMetadata_initialized,
+      WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
+      WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
+      WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
+      WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
+      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
+      WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
+      io' = io.set(c, if ({ tag: "Ok", v: { tag: "None", v: 0 } }.tag == "Ok") t9 else IO_ERR),
+      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+      WalFile_restart_log_ret' = WalFile_restart_log_ret,
+    }
+  }
+
   // from core/storage/wal.rs:5168 (WalFile::complete_append_frame)
   action WalFile_complete_append_frame(c: str, p_page_id: int, p_frame_id: int): bool = {
     all {
@@ -1924,7 +2144,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5313 (Pager::cleanup_after_checkpoint_failure)
+  // from core/storage/pager.rs:5365 (Pager::cleanup_after_checkpoint_failure)
   action Pager_cleanup_after_checkpoint_failure(c: str): bool = {
     val t0 = CheckpointPhase_is_NotCheckpointing(Pager_checkpoint_state.get(c).phase)
     val t1 = Pager_checkpoint_state.get(c).with("phase", CheckpointPhase_NotCheckpointing)
@@ -2064,7 +2284,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5477 (Pager::checkpoint_phase_start)
+  // from core/storage/pager.rs:5529 (Pager::checkpoint_phase_start)
   action Pager_checkpoint_phase_start(c: str, p_mode: CheckpointMode): bool = {
     val t0 = CheckpointPhase_is_NotCheckpointing(Pager_checkpoint_state.get(c).phase)
     val t1 = CheckpointPhase_Checkpoint(p_mode)
@@ -2105,7 +2325,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5509 (Pager::checkpoint_phase_checkpoint)
+  // from core/storage/pager.rs:5561 (Pager::checkpoint_phase_checkpoint)
   action Pager_checkpoint_phase_checkpoint(c: str): bool = {
     nondet nd0 = oneOf(Set(true, false))
     val t0 = CheckpointPhase_is_Checkpoint(Pager_checkpoint_state.get(c).phase)
@@ -3024,7 +3244,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5554 (Pager::checkpoint_phase_truncate_db_file)
+  // from core/storage/pager.rs:5606 (Pager::checkpoint_phase_truncate_db_file)
   action Pager_checkpoint_phase_truncate_db_file(c: str): bool = {
     nondet nd0 = oneOf(Set(true, false))
     nondet nd1 = oneOf(Set(true, false))
@@ -3294,71 +3514,6 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5656 (Pager::checkpoint_phase_sync_db_file)
-  action Pager_checkpoint_phase_sync_db_file(c: str): bool = {
-    val t0 = CheckpointPhase_is_SyncDbFile(Pager_checkpoint_state.get(c).phase)
-    val t1 = (t0) implies ((Pager_checkpoint_state.get(c).result.tag == "Some"))
-    val t2 = not(not(Pager_checkpoint_state.get(c).result.v.db_sync_sent))
-    val t3 = (and { t0, t2 }) implies ((Pager_checkpoint_state.get(c).result.tag == "Some"))
-    val t4 = (and { t0, t2 }) implies ((Pager_checkpoint_state.get(c).mode.tag == "Some"))
-    val t5 = (Pager_checkpoint_state.get(c).result.v.wal_checkpoint_backfilled > 0)
-    val t6 = CheckpointMode_is_Restart(Pager_checkpoint_state.get(c).mode.v)
-    val t7 = CheckpointMode_is_Truncate(Pager_checkpoint_state.get(c).mode.v)
-    val t8 = not(t5)
-    val t9 = and { t5, t6 }
-    val t10 = and { t5, not(t6), t7 }
-    val t11 = or { t8, t9, t10 }
-    val t12 = not(t7)
-    val t13 = or { t7, t12 }
-    val t14 = if (t7) CheckpointPhase_TruncateWalFile else CheckpointPhase_Finalize
-    val t15 = and { t11, t13 }
-    val t16 = and { t5, not(t6), not(t7) }
-    val t17 = or { t15, t16 }
-    val t18 = if (t15) t14 else CheckpointPhase_ReadDbIdentity(Pager_checkpoint_state.get(c).result.v.wal_total_backfilled)
-    val t19 = Pager_checkpoint_state.get(c).with("phase", t18)
-    val t20 = (and { t0, not(t2) }) implies ((IO_NONE.st == "none"))
-    val t21 = { op: "sync", file: "db", arg: 0, pages: Set(), st: "pending" }
-    val t22 = (and { t0, not(t2) }) implies ((Pager_checkpoint_state.get(c).result.tag == "Some"))
-    val t23 = Pager_checkpoint_state.get(c).with("result", Pager_checkpoint_state.get(c).result.with("v", Pager_checkpoint_state.get(c).result.v.with("db_sync_sent", true)))
-    val t24 = and { t2, t17 }
-    val t25 = not(t2)
-    val t26 = or { t24, t25 }
-    val t27 = if (t24) t19 else t23
-    val t28 = if (t24) IO_NONE else t21
-    all {
-      io_ready(io.get(c)),
-      not(not(t0)),
-      WalGen_ok' = (WalGen_ok and t1 and t3 and t4 and t20 and t22),
-      Pager_checkpoint_state' = Pager_checkpoint_state.set(c, t27),
-      Pager_commit_info' = Pager_commit_info,
-      Pager_dirty_pages' = Pager_dirty_pages,
-      WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
-      WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
-      WalFile_dirty' = WalFile_dirty,
-      WalFile_max_frame' = WalFile_max_frame,
-      WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
-      WalFile_min_frame' = WalFile_min_frame,
-      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint,
-      WalFile_transaction_count' = WalFile_transaction_count,
-      WalFile_write_lock_held' = WalFile_write_lock_held,
-      WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
-      WalSharedMetadata_initialized' = WalSharedMetadata_initialized,
-      WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
-      WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
-      WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
-      WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
-      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
-      WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
-      io' = io.set(c, if ({ tag: "Ok", v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } }.tag == "Ok") t28 else IO_ERR),
-      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
-      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
-      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
-      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
-      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
-      WalFile_restart_log_ret' = WalFile_restart_log_ret,
-    }
-  }
-
   // from core/storage/wal.rs:5672 (WalFile::restart_log)
   action WalFile_restart_log(c: str): bool = {
     val t0 = mget(WalSharedRuntime_read_locks, 1)
@@ -3564,7 +3719,72 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5698 (Pager::checkpoint_phase_read_db_identity)
+  // from core/storage/pager.rs:5708 (Pager::checkpoint_phase_sync_db_file)
+  action Pager_checkpoint_phase_sync_db_file(c: str): bool = {
+    val t0 = CheckpointPhase_is_SyncDbFile(Pager_checkpoint_state.get(c).phase)
+    val t1 = (t0) implies ((Pager_checkpoint_state.get(c).result.tag == "Some"))
+    val t2 = not(not(Pager_checkpoint_state.get(c).result.v.db_sync_sent))
+    val t3 = (and { t0, t2 }) implies ((Pager_checkpoint_state.get(c).result.tag == "Some"))
+    val t4 = (and { t0, t2 }) implies ((Pager_checkpoint_state.get(c).mode.tag == "Some"))
+    val t5 = (Pager_checkpoint_state.get(c).result.v.wal_checkpoint_backfilled > 0)
+    val t6 = CheckpointMode_is_Restart(Pager_checkpoint_state.get(c).mode.v)
+    val t7 = CheckpointMode_is_Truncate(Pager_checkpoint_state.get(c).mode.v)
+    val t8 = not(t5)
+    val t9 = and { t5, t6 }
+    val t10 = and { t5, not(t6), t7 }
+    val t11 = or { t8, t9, t10 }
+    val t12 = not(t7)
+    val t13 = or { t7, t12 }
+    val t14 = if (t7) CheckpointPhase_TruncateWalFile else CheckpointPhase_Finalize
+    val t15 = and { t11, t13 }
+    val t16 = and { t5, not(t6), not(t7) }
+    val t17 = or { t15, t16 }
+    val t18 = if (t15) t14 else CheckpointPhase_ReadDbIdentity(Pager_checkpoint_state.get(c).result.v.wal_total_backfilled)
+    val t19 = Pager_checkpoint_state.get(c).with("phase", t18)
+    val t20 = (and { t0, not(t2) }) implies ((IO_NONE.st == "none"))
+    val t21 = { op: "sync", file: "db", arg: 0, pages: Set(), st: "pending" }
+    val t22 = (and { t0, not(t2) }) implies ((Pager_checkpoint_state.get(c).result.tag == "Some"))
+    val t23 = Pager_checkpoint_state.get(c).with("result", Pager_checkpoint_state.get(c).result.with("v", Pager_checkpoint_state.get(c).result.v.with("db_sync_sent", true)))
+    val t24 = and { t2, t17 }
+    val t25 = not(t2)
+    val t26 = or { t24, t25 }
+    val t27 = if (t24) t19 else t23
+    val t28 = if (t24) IO_NONE else t21
+    all {
+      io_ready(io.get(c)),
+      not(not(t0)),
+      WalGen_ok' = (WalGen_ok and t1 and t3 and t4 and t20 and t22),
+      Pager_checkpoint_state' = Pager_checkpoint_state.set(c, t27),
+      Pager_commit_info' = Pager_commit_info,
+      Pager_dirty_pages' = Pager_dirty_pages,
+      WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
+      WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
+      WalFile_dirty' = WalFile_dirty,
+      WalFile_max_frame' = WalFile_max_frame,
+      WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
+      WalFile_min_frame' = WalFile_min_frame,
+      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint,
+      WalFile_transaction_count' = WalFile_transaction_count,
+      WalFile_write_lock_held' = WalFile_write_lock_held,
+      WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
+      WalSharedMetadata_initialized' = WalSharedMetadata_initialized,
+      WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
+      WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
+      WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
+      WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
+      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
+      WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
+      io' = io.set(c, if ({ tag: "Ok", v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } }.tag == "Ok") t28 else IO_ERR),
+      InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+      WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+      WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+      WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+      WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+      WalFile_restart_log_ret' = WalFile_restart_log_ret,
+    }
+  }
+
+  // from core/storage/pager.rs:5750 (Pager::checkpoint_phase_read_db_identity)
   action Pager_checkpoint_phase_read_db_identity(c: str): bool = {
     nondet nd0 = oneOf(Set(true, false))
     val t0 = CheckpointPhase_is_ReadDbIdentity(Pager_checkpoint_state.get(c).phase)
@@ -3620,7 +3840,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5811 (Pager::checkpoint_phase_sync_backfill_proof)
+  // from core/storage/pager.rs:5863 (Pager::checkpoint_phase_sync_backfill_proof)
   action Pager_checkpoint_phase_sync_backfill_proof(c: str): bool = {
     val t0 = CheckpointPhase_is_SyncBackfillProof(Pager_checkpoint_state.get(c).phase)
     val t1 = CheckpointPhase_PublishBackfill(CheckpointPhase_SyncBackfillProof_0(Pager_checkpoint_state.get(c).phase))
@@ -3659,7 +3879,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5831 (Pager::checkpoint_phase_publish_backfill)
+  // from core/storage/pager.rs:5883 (Pager::checkpoint_phase_publish_backfill)
   action Pager_checkpoint_phase_publish_backfill(c: str): bool = {
     val t0 = CheckpointPhase_is_PublishBackfill(Pager_checkpoint_state.get(c).phase)
     val t1 = (t0) implies ((Pager_checkpoint_state.get(c).result.tag == "Some"))
@@ -3710,7 +3930,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5888 (Pager::checkpoint_phase_truncate_wal_file)
+  // from core/storage/pager.rs:5940 (Pager::checkpoint_phase_truncate_wal_file)
   action Pager_checkpoint_phase_truncate_wal_file(c: str): bool = {
     nondet nd0 = oneOf(Set(true, false))
     val t0 = CheckpointPhase_is_TruncateWalFile(Pager_checkpoint_state.get(c).phase)
@@ -3799,7 +4019,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/pager.rs:5930 (Pager::checkpoint_phase_finalize)
+  // from core/storage/pager.rs:5982 (Pager::checkpoint_phase_finalize)
   action Pager_checkpoint_phase_finalize(c: str): bool = {
     val t0 = CheckpointPhase_is_Finalize(Pager_checkpoint_state.get(c).phase)
     val t1 = Pager_checkpoint_state.get(c).result

@@ -1384,14 +1384,15 @@ enum PageSource {
 }
 
 impl CommitInfo {
-    fn reset(&mut self) {
+    /// Clears the completions and the page lists. Pager::reset_commit_info resets the
+    /// other fields.
+    #[quint(opaque)]
+    fn reset_io(&mut self) {
         self.group = None;
         self.completion_group = None;
         self.pending_sync = None;
-        self.state = CommitState::PrepareWal;
         self.collected_pages.clear();
         self.page_sources.clear();
-        self.prepared_frames.clear();
         self.page_source_cursor = 0;
     }
 
@@ -4690,11 +4691,9 @@ impl Pager {
         sync_mode: SyncMode,
         data_sync_retry: bool,
     ) -> IOResultOr<()> {
-        {
-            let mut commit_info = self.commit_info.write();
-            if commit_info.state == CommitState::PrepareWal {
-                commit_info.reset();
-            }
+        let state = self.commit_info.read().state;
+        if state == CommitState::PrepareWal {
+            self.reset_commit_info();
         }
 
         // Wait for spill writes before publishing frames
@@ -4709,13 +4708,29 @@ impl Pager {
             data_sync_retry,
         );
         if result.is_err() {
-            self.commit_info.write().reset();
+            self.commit_wal_failed();
         }
         result
     }
 
+    /// Resets the commit state after a commit step failed.
+    #[quint(action, io_err)]
+    fn commit_wal_failed(&self) {
+        self.reset_commit_info();
+    }
+
+    #[quint(action)]
     pub fn commit_wal_end(&self) {
-        self.commit_info.write().reset();
+        self.reset_commit_info();
+    }
+
+    /// Resets the commit state machine to PrepareWal.
+    #[quint(inline)]
+    fn reset_commit_info(&self) {
+        let mut commit_info = self.commit_info.write();
+        commit_info.reset_io();
+        commit_info.state = CommitState::PrepareWal;
+        commit_info.prepared_frames.clear();
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
@@ -4805,30 +4820,67 @@ impl Pager {
     }
 
     /// One step of commit_wal_inner in CommitState::GetDbSize.
+    #[quint(
+        action,
+        io_ready,
+        guard = "matches!(self.commit_info.read().state, CommitState::GetDbSize)"
+    )]
     fn commit_phase_get_db_size(&self) -> IOResultOr<Option<()>> {
-        let db_size = return_if_io!(self.with_header(|h| h.database_size));
-        self.commit_info.write().state = CommitState::ScanAndIssueReads {
-            db_size: db_size.get(),
-        };
+        let db_size = return_if_io!(self.commit_db_size());
+        self.commit_info.write().state = CommitState::ScanAndIssueReads { db_size };
         Ok(IOResult::Done(None))
     }
 
-    /// One step of commit_wal_inner in CommitState::ScanAndIssueReads.
-    fn commit_phase_scan_and_issue_reads(&self, db_size: u32) -> IOResultOr<Option<()>> {
-        let mut commit_info = self.commit_info.write();
-        let dirty_pages = self.dirty_pages.read();
+    /// The database size in pages, from the database header.
+    #[quint(opaque)]
+    fn commit_db_size(&self) -> IOResultOr<u32> {
+        let db_size = return_if_io!(self.with_header(|h| h.database_size));
+        Ok(IOResult::Done(db_size.get()))
+    }
 
-        if dirty_pages.is_empty() {
+    /// One step of commit_wal_inner in CommitState::ScanAndIssueReads.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CommitState::ScanAndIssueReads { db_size } = self.commit_info.read().state",
+        args(db_size = "0")
+    )]
+    fn commit_phase_scan_and_issue_reads(&self, db_size: u32) -> IOResultOr<Option<()>> {
+        let page_count = self.dirty_pages.read().len() as usize;
+        if page_count == 0 {
             // No dirty pages to flush, but that does not mean the
             // WAL is clean: frames written through
             // write_frame_raw() bypass dirty-page tracking, and
             // callers (e.g. the sync engine ending a raw-insert
             // session) treat this commit as their durability
             // barrier. WaitSync fsyncs if the WAL is dirty.
-            commit_info.state = CommitState::WaitSync;
+            self.commit_info.write().state = CommitState::WaitSync;
             return Ok(IOResult::Done(None));
         }
-        let page_count = dirty_pages.len() as usize;
+        let issued_reads = self.issue_page_source_reads(page_count)?;
+        if issued_reads {
+            // WaitBatchedReads also catches a read that failed
+            // before we got here: the group keeps its error.
+            self.commit_info.write().state = CommitState::WaitBatchedReads {
+                db_size,
+                page_count,
+            };
+            return Ok(IOResult::Done(None));
+        }
+        self.commit_info.write().state = CommitState::PrepareFrames {
+            db_size,
+            page_count,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// Fills `page_sources` with one entry for each of the `page_count` dirty pages and
+    /// issues reads for the pages that are not in the page cache. It returns true when it
+    /// issued reads.
+    #[quint(opaque)]
+    fn issue_page_source_reads(&self, page_count: usize) -> Result<bool> {
+        let mut commit_info = self.commit_info.write();
+        let dirty_pages = self.dirty_pages.read();
         commit_info.initialize(page_count);
         let mut cache = self.page_cache.write();
 
@@ -4847,55 +4899,52 @@ impl Pager {
                 commit_info.page_sources.push(PageSource::Evicted(page));
             }
         }
-        drop(cache);
-        drop(dirty_pages);
-        let issued_reads = !commit_info
+        Ok(!commit_info
             .group
             .as_ref()
             .expect("initialize() created the group")
-            .is_empty();
-        if issued_reads {
-            // WaitBatchedReads also catches a read that failed
-            // before we got here: the group keeps its error.
-            commit_info.state = CommitState::WaitBatchedReads {
-                db_size,
-                page_count,
-            };
-            return Ok(IOResult::Done(None));
+            .is_empty())
+    }
+
+    /// One step of commit_wal_inner in CommitState::WaitBatchedReads.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CommitState::WaitBatchedReads { db_size, page_count } = self.commit_info.read().state",
+        args(db_size = "0", page_count = "0")
+    )]
+    fn commit_phase_wait_batched_reads(
+        &self,
+        db_size: u32,
+        page_count: usize,
+    ) -> IOResultOr<Option<()>> {
+        if let Some(c) = self.wait_commit_reads()? {
+            io_yield_one!(c);
         }
-        commit_info.state = CommitState::PrepareFrames {
+        // All reads complete and successful, proceed to frame preparation
+        self.commit_info.write().state = CommitState::PrepareFrames {
             db_size,
             page_count,
         };
         Ok(IOResult::Done(None))
     }
 
-    /// One step of commit_wal_inner in CommitState::WaitBatchedReads.
-    fn commit_phase_wait_batched_reads(
-        &self,
-        db_size: u32,
-        page_count: usize,
-    ) -> IOResultOr<Option<()>> {
+    /// Waits for the reads that ScanAndIssueReads issued. It returns the completion to wait
+    /// for, or None when all reads finished without an error.
+    #[quint(io = "read", io_file = "db", io_poll)]
+    fn wait_commit_reads(&self) -> Result<Option<Completion>> {
         let reads = self.commit_completion();
         if !reads.finished() {
-            io_yield_one!(reads);
+            return Ok(Some(reads));
         }
         let mut commit_info = self.commit_info.write();
         if !reads.succeeded() {
-            return Err(LimboError::CompletionError(
-                reads
-                    .get_error()
-                    .unwrap_or(CompletionError::IOError(std::io::ErrorKind::Other, "read")),
-            )
-            .into());
+            return Err(LimboError::CompletionError(reads.get_error().unwrap_or(
+                CompletionError::IOError(std::io::ErrorKind::Other, "read"),
+            )));
         }
-        // All reads complete and successful, proceed to frame preparation
         commit_info.completion_group = None;
-        commit_info.state = CommitState::PrepareFrames {
-            db_size,
-            page_count,
-        };
-        Ok(IOResult::Done(None))
+        Ok(None)
     }
 
     /// One step of commit_wal_inner in CommitState::PrepareFrames.
@@ -6712,7 +6761,7 @@ impl Pager {
         self.pending_reads.write().clear();
         *self.checkpoint_state.write() = PagerCheckpointState::default();
         self.syncing.store(false, Ordering::SeqCst);
-        self.commit_info.write().reset();
+        self.reset_commit_info();
         *self.allocate_page_state.write() = AllocatePageState::Start;
         *self.free_page_state.write() = FreePageState::Start;
         *self.spill_state.write() = SpillState::Idle;
