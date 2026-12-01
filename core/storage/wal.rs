@@ -799,6 +799,17 @@ pub trait Wal: Debug + Send + Sync {
         mode: CheckpointMode,
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult>;
+    /// Run the step of the checkpoint state machine for its current state. It returns
+    /// `Done(None)` when the state machine moved to a new state and the caller must call it
+    /// again, and `Done(Some(result))` when the checkpoint is complete. On an error, the
+    /// checkpoint lock is released and the state machine is reset.
+    fn checkpoint_step(
+        &self,
+        pager: &Pager,
+        mode: CheckpointMode,
+        lock_source: CheckpointLockSource,
+        sync_mode: SyncMode,
+    ) -> IOResultOr<Option<CheckpointResult>>;
     fn install_durable_backfill_proof(
         &self,
         max_frame: u64,
@@ -3291,7 +3302,7 @@ enum CheckpointLocks {
 /// itself or consume checkpoint_lock already held by the caller.
 /// Most of the time, the default `Acquire` is used, except for VACUUM.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CheckpointLockSource {
+pub enum CheckpointLockSource {
     #[default]
     Acquire,
     HeldByCaller,
@@ -4303,6 +4314,16 @@ impl Wal for WalFile {
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult> {
         self.checkpoint_inner(pager, mode, CheckpointLockSource::Acquire, sync_mode)
+    }
+
+    fn checkpoint_step(
+        &self,
+        pager: &Pager,
+        mode: CheckpointMode,
+        lock_source: CheckpointLockSource,
+        sync_mode: SyncMode,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        self.checkpoint_dispatch(pager, mode, lock_source, sync_mode)
             .inspect_err(|e| {
                 tracing::debug!("WAL checkpoint failed: {e}");
                 let _ = self.checkpoint_guard.write().take();
@@ -4323,11 +4344,6 @@ impl Wal for WalFile {
             CheckpointLockSource::HeldByCaller,
             sync_mode,
         )
-        .inspect_err(|e| {
-            tracing::debug!("WAL checkpoint failed: {e}");
-            let _ = self.checkpoint_guard.write().take();
-            self.ongoing_checkpoint.write().state = CheckpointState::Start;
-        })
     }
 
     fn install_durable_backfill_proof(
@@ -5151,9 +5167,25 @@ impl WalFile {
         sync_mode: SyncMode,
     ) -> IOResultOr<CheckpointResult> {
         loop {
-            let state = self.ongoing_checkpoint.read().state.clone();
-            tracing::debug!(?state);
-            let step = match state {
+            match self.checkpoint_step(pager, mode, lock_source, sync_mode)? {
+                IOResult::Done(Some(r)) => return Ok(IOResult::Done(r)),
+                IOResult::Done(None) => {}
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
+            }
+        }
+    }
+
+    /// The step of the checkpoint state machine for its current state.
+    fn checkpoint_dispatch(
+        &self,
+        pager: &Pager,
+        mode: CheckpointMode,
+        lock_source: CheckpointLockSource,
+        sync_mode: SyncMode,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let state = self.ongoing_checkpoint.read().state.clone();
+        tracing::debug!(?state);
+        match state {
                 // Acquire the relevant exclusive locks and checkpoint_lock
                 // so no other checkpointer can run. fsync WAL if there are unapplied frames.
                 // Decide the largest frame we are allowed to back‑fill.
@@ -5175,12 +5207,6 @@ impl WalFile {
                 // Compute checkpoint result, update nBackfills, restart log if needed.
                 CheckpointState::DetermineResult => self.checkpoint_determine_result(mode),
                 CheckpointState::Finalize { .. } => self.checkpoint_finalize(mode),
-            };
-            match step? {
-                IOResult::Done(Some(r)) => return Ok(IOResult::Done(r)),
-                IOResult::Done(None) => {}
-                IOResult::IO(io) => return Ok(IOResult::IO(io)),
-            }
         }
     }
 

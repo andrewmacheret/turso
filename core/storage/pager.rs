@@ -1260,7 +1260,7 @@ enum CommitState {
 }
 
 #[derive(Debug, Default)]
-struct CheckpointState {
+struct PagerCheckpointState {
     phase: CheckpointPhase,
     /// The checkpoint result, set after WAL checkpoint completes
     result: Option<CheckpointResult>,
@@ -1727,7 +1727,7 @@ pub struct Pager {
     subjournal: RwLock<Option<Subjournal>>,
     savepoints: Arc<RwLock<Vec<Savepoint>>>,
     commit_info: RwLock<CommitInfo>,
-    checkpoint_state: RwLock<CheckpointState>,
+    checkpoint_state: RwLock<PagerCheckpointState>,
     syncing: Arc<AtomicBool>,
     auto_vacuum_mode: AtomicU8,
     /// The state of the current allocate page operation.
@@ -2047,7 +2047,7 @@ impl Pager {
                 page_source_cursor: 0,
             }),
             syncing: Arc::new(AtomicBool::new(false)),
-            checkpoint_state: RwLock::new(CheckpointState::default()),
+            checkpoint_state: RwLock::new(PagerCheckpointState::default()),
             buffer_pool,
             auto_vacuum_mode: AtomicU8::new(AutoVacuumMode::None.into()),
             allocate_page1_state,
@@ -5348,13 +5348,13 @@ impl Pager {
         sync_mode: crate::SyncMode,
         clear_page_cache: bool,
     ) -> IOResultOr<Option<CheckpointResult>> {
-        let checkpoint_lock_source = self.checkpoint_state.read().lock_source;
-        let res = return_if_io!(match checkpoint_lock_source {
-            CheckpointLockSource::Acquire => wal.checkpoint(self, mode, sync_mode),
-            CheckpointLockSource::HeldByCaller => {
-                wal.vacuum_checkpoint_with_held_lock(self, sync_mode)
-            }
-        });
+        let lock_source = self.checkpoint_state.read().lock_source;
+        // One WAL checkpoint step per call: the pager stays in this phase until the WAL
+        // checkpoint state machine returns its result.
+        let Some(res) = return_if_io!(wal.checkpoint_step(self, mode, lock_source, sync_mode))
+        else {
+            return Ok(IOResult::Done(None));
+        };
         let mut state = self.checkpoint_state.write();
         if matches!(mode, CheckpointMode::Truncate { .. })
             // `should_truncate` will be true for successful truncate checkpoint
@@ -6469,7 +6469,7 @@ impl Pager {
 
     fn reset_internal_states(&self) {
         self.pending_reads.write().clear();
-        *self.checkpoint_state.write() = CheckpointState::default();
+        *self.checkpoint_state.write() = PagerCheckpointState::default();
         self.syncing.store(false, Ordering::SeqCst);
         self.commit_info.write().reset();
         *self.allocate_page_state.write() = AllocatePageState::Start;
