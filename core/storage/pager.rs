@@ -1226,8 +1226,9 @@ impl Page {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
 /// The state of the current pager cache commit.
+#[quint(sum)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CommitState {
     /// Prepare WAL header for commit if needed
     PrepareWal,
@@ -1238,10 +1239,18 @@ enum CommitState {
     /// Scan all dirty pages and issue concurrent reads for evicted (spilled) pages.
     ScanAndIssueReads { db_size: u32 },
     /// Wait for all batched reads of evicted pages to complete.
-    WaitBatchedReads { db_size: u32, page_count: usize },
+    WaitBatchedReads {
+        db_size: u32,
+        #[quint(payload)]
+        page_count: usize,
+    },
     /// Collect pages (now all available) and prepare WAL frames. `page_count` is the
     /// number of dirty pages that ScanAndIssueReads found.
-    PrepareFrames { db_size: u32, page_count: usize },
+    PrepareFrames {
+        db_size: u32,
+        #[quint(payload)]
+        page_count: usize,
+    },
     /// All frames prepared, writes are in flight
     WaitWrites,
     /// Wait for the WAL fsync that makes the commit durable. Every commit
@@ -1344,17 +1353,24 @@ pub enum BtreePageAllocMode {
 }
 
 /// This will keep track of the state of current cache commit in order to not repeat work
+#[quint(record)]
 struct CommitInfo {
     /// Group the reads or writes of the current step are added to. Taken
     /// and built by `commit_completion` when the step waits on it.
+    #[quint(skip)]
     group: Option<CompletionGroup>,
     /// The built `group`, cached so re-entries wait on the same completion.
+    #[quint(skip)]
     completion_group: Option<Completion>,
     /// The fsync in flight, if `WaitSync` has submitted one.
+    #[quint(skip)]
     pending_sync: Option<Completion>,
     state: CommitState,
+    #[quint(skip)]
     collected_pages: Vec<PageRef>,
+    #[quint(skip)]
     page_sources: Vec<PageSource>,
+    #[quint(skip)]
     page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
 }
@@ -1731,6 +1747,7 @@ pub struct Pager {
     #[cfg(any(test, feature = "test_helper"))]
     spill_yield: SpillYieldHook,
     /// Dirty pages as a bitmap, naturally sorted by page number.
+    #[quint(var)]
     dirty_pages: Arc<RwLock<RoaringBitmap>>,
     /// Counts every `add_dirty` call, monotonically: the dirty-page set
     /// itself cannot tell whether a page was dirtied in a time window,
@@ -1738,6 +1755,7 @@ pub struct Pager {
     pages_dirtied_count: AtomicU64,
     subjournal: RwLock<Option<Subjournal>>,
     savepoints: Arc<RwLock<Vec<Savepoint>>>,
+    #[quint(var)]
     commit_info: RwLock<CommitInfo>,
     #[quint(var)]
     checkpoint_state: RwLock<PagerCheckpointState>,

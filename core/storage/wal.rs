@@ -3070,6 +3070,7 @@ pub struct WalSharedMetadata {
     pub last_checksum: (u32, u32), // Check of last frame in WAL, this is a cumulative checksum over all frames in the WAL
     pub loaded: AtomicBool,
     pub loaded_from_disk_scan: AtomicBool,
+    #[quint(var)]
     pub initialized: AtomicBool,
 }
 
