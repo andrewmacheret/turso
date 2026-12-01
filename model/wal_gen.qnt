@@ -1288,7 +1288,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/wal.rs:5455 (WalFile::determine_max_safe_checkpoint_frame)
+  // from core/storage/wal.rs:5484 (WalFile::determine_max_safe_checkpoint_frame)
   action WalFile_determine_max_safe_checkpoint_frame(c: str): bool = {
     val t0 = (WalSharedMetadata_max_frame <= 4294967295)
     val t1 = mget(WalSharedRuntime_read_locks, 1)
@@ -1468,7 +1468,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/wal.rs:5508 (WalFile::restart_log)
+  // from core/storage/wal.rs:5537 (WalFile::restart_log)
   action WalFile_restart_log(c: str): bool = {
     val t0 = mget(WalSharedRuntime_read_locks, 1)
     val t1 = ((t0 % 2) != 0)
