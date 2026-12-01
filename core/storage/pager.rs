@@ -4717,188 +4717,20 @@ impl Pager {
             let state = self.commit_info.read().state;
             trace!(?state);
 
-            match state {
-                CommitState::PrepareWal => {
-                    let page_sz = self.get_page_size_unchecked();
-                    let c = wal.prepare_wal_start(page_sz)?;
-                    let Some(c) = c else {
-                        self.commit_info.write().state = CommitState::GetDbSize;
-                        continue;
-                    };
-                    self.commit_info.write().state = CommitState::PrepareWalSync;
-                    if !c.succeeded() {
-                        io_yield_one!(c);
-                    }
-                }
-                CommitState::PrepareWalSync => {
-                    let c = wal.prepare_wal_finish(self.get_sync_type())?;
-                    self.commit_info.write().state = CommitState::GetDbSize;
-                    if !c.succeeded() {
-                        io_yield_one!(c);
-                    }
-                }
-                CommitState::GetDbSize => {
-                    let db_size = return_if_io!(self.with_header(|h| h.database_size));
-                    self.commit_info.write().state = CommitState::ScanAndIssueReads {
-                        db_size: db_size.get(),
-                    };
-                }
+            let step = match state {
+                CommitState::PrepareWal => self.commit_phase_prepare_wal(wal),
+                CommitState::PrepareWalSync => self.commit_phase_prepare_wal_sync(wal),
+                CommitState::GetDbSize => self.commit_phase_get_db_size(),
                 CommitState::ScanAndIssueReads { db_size } => {
-                    let mut commit_info = self.commit_info.write();
-                    let dirty_pages = self.dirty_pages.read();
-
-                    if dirty_pages.is_empty() {
-                        // No dirty pages to flush, but that does not mean the
-                        // WAL is clean: frames written through
-                        // write_frame_raw() bypass dirty-page tracking, and
-                        // callers (e.g. the sync engine ending a raw-insert
-                        // session) treat this commit as their durability
-                        // barrier. WaitSync fsyncs if the WAL is dirty.
-                        commit_info.state = CommitState::WaitSync;
-                        continue;
-                    }
-                    commit_info.initialize(dirty_pages.len() as usize);
-                    let mut cache = self.page_cache.write();
-
-                    for page_id in dirty_pages.iter() {
-                        let page_id = page_id as usize;
-                        let page_key = PageCacheKey::new(page_id);
-                        if cache.peek(&page_key, false).is_some() {
-                            commit_info.page_sources.push(PageSource::Cached(page_id));
-                        } else {
-                            let group = commit_info
-                                .group
-                                .as_mut()
-                                .expect("initialize() created the group");
-                            let (page, _completion) =
-                                self.read_page_no_cache(page_id as i64, None, false, Some(group))?;
-                            commit_info.page_sources.push(PageSource::Evicted(page));
-                        }
-                    }
-                    drop(cache);
-                    drop(dirty_pages);
-                    let issued_reads = !commit_info
-                        .group
-                        .as_ref()
-                        .expect("initialize() created the group")
-                        .is_empty();
-                    if issued_reads {
-                        // WaitBatchedReads also catches a read that failed
-                        // before we got here: the group keeps its error.
-                        commit_info.state = CommitState::WaitBatchedReads { db_size };
-                        continue;
-                    }
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                    self.commit_phase_scan_and_issue_reads(db_size)
                 }
                 CommitState::WaitBatchedReads { db_size } => {
-                    let reads = self.commit_completion();
-                    if !reads.finished() {
-                        io_yield_one!(reads);
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if !reads.succeeded() {
-                        return Err(LimboError::CompletionError(reads.get_error().unwrap_or(
-                            CompletionError::IOError(std::io::ErrorKind::Other, "read"),
-                        ))
-                        .into());
-                    }
-                    // All reads complete and successful, proceed to frame preparation
-                    commit_info.completion_group = None;
-                    commit_info.state = CommitState::PrepareFrames { db_size };
+                    self.commit_phase_wait_batched_reads(db_size)
                 }
                 CommitState::PrepareFrames { db_size } => {
-                    let page_sz = self.get_page_size_unchecked();
-                    let mut commit_info = self.commit_info.write();
-                    let mut cache = self.page_cache.write();
-
-                    'inner: loop {
-                        let cursor = commit_info.page_source_cursor;
-                        if cursor >= commit_info.page_sources.len() {
-                            break 'inner;
-                        }
-
-                        let total = commit_info.page_sources.len();
-                        let is_last = cursor + 1 >= total;
-                        // Linear consumption, no lookup required
-                        let page = match &commit_info.page_sources[cursor] {
-                            PageSource::Cached(page_id) => {
-                                let page_key = PageCacheKey::new(*page_id);
-                                cache
-                                    .get(&page_key)?
-                                    .expect("page evicted between scan and prepare")
-                            }
-                            PageSource::Evicted(page) => page.clone(),
-                        };
-                        // Defensive check: prepare_frames will read page contents,
-                        // which panics if the buffer is not loaded. If we got here
-                        // with an unloaded page (e.g. an evicted dirty page whose
-                        // backing WAL frame was truncated by a savepoint rollback),
-                        // surface an internal error instead of panicking.
-                        if !page.is_loaded() {
-                            return Err(LimboError::InternalError(format!(
-                                "dirty page {} has no buffer loaded at commit time",
-                                page.get().id()
-                            ))
-                            .into());
-                        }
-                        turso_assert!(
-                            page.get().overflow_cells.is_empty(),
-                            "dirty page still has overflow cells at commit time",
-                            { "page_id": page.get().id() }
-                        );
-                        commit_info.page_source_cursor += 1;
-                        commit_info.collected_pages.push(page);
-
-                        if commit_info.collected_pages.len() == IOV_MAX || is_last {
-                            self.prepare_collected_frames(
-                                &mut commit_info,
-                                wal,
-                                page_sz,
-                                db_size,
-                                is_last,
-                            )?;
-                        }
-                    }
-                    drop(cache);
-                    if commit_info.prepared_frames.is_empty() {
-                        turso_assert!(
-                            self.dirty_pages.read().is_empty(),
-                            "dirty pages must be empty if no frames prepared"
-                        );
-                        return Ok(IOResult::Done(()));
-                    }
-                    // Submit all WAL writes
-                    let wal_file = wal.wal_file()?;
-                    let mut batch = WriteBatch::new(wal_file);
-                    for prepared in &commit_info.prepared_frames {
-                        batch.writev(prepared.offset, &prepared.bufs);
-                    }
-                    let mut group = CompletionGroup::new(|_| {});
-                    batch.submit(Some(&mut group))?;
-                    commit_info.group = Some(group);
-                    commit_info.completion_group = None;
-                    commit_info.state = CommitState::WaitWrites;
+                    self.commit_phase_prepare_frames(wal, db_size)
                 }
-                CommitState::WaitWrites => {
-                    let writes = self.commit_completion();
-                    if !writes.finished() {
-                        io_yield_one!(writes);
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if !writes.succeeded() {
-                        commit_info.completion_group = None;
-                        commit_info.prepared_frames.clear();
-                        return Err(LimboError::CompletionError(CompletionError::IOError(
-                            std::io::ErrorKind::Other,
-                            "write",
-                        ))
-                        .into());
-                    }
-                    commit_info.completion_group = None;
-                    // All writes complete; WaitSync submits the WAL fsync if
-                    // one is owed.
-                    commit_info.state = CommitState::WaitSync;
-                }
+                CommitState::WaitWrites => self.commit_phase_wait_writes(),
                 // To protect against partial writes, we MUST ensure that all write Completions
                 // finish before submitting the fsync. It is possible that a partial write will
                 // cause an IO backend to resubmit the write (particularly with io_uring) and we
@@ -4907,74 +4739,305 @@ impl Pager {
                 // to ensure durability in the case of partial writes is to ensure the pwritev
                 // completes before the fsync is submitted.
                 CommitState::WaitSync => {
-                    // A pending fsync means a previous entry into this state
-                    // already submitted it; wait on it instead of submitting
-                    // a second one.
-                    let pending = self.commit_info.read().pending_sync.clone();
-                    let need_fsync =
-                        !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
-                    let sync_c = match pending {
-                        Some(c) => Some(c),
-                        None if sync_mode == SyncMode::Full && need_fsync => {
-                            let sync_c = wal.sync(self.get_sync_type())?;
-                            self.commit_info.write().pending_sync = Some(sync_c.clone());
-                            Some(sync_c)
-                        }
-                        None => None,
-                    };
-                    if let Some(sync_c) = sync_c {
-                        // Wait for fsync to complete
-                        if !sync_c.finished() {
-                            io_yield_one!(sync_c);
-                        }
-                        // Check for fsync error as we might need to panic on data_sync_retry=off
-                        let mut commit_info = self.commit_info.write();
-                        if !sync_c.succeeded() {
-                            commit_info.pending_sync = None;
-                            commit_info.prepared_frames.clear();
-
-                            if !data_sync_retry {
-                                panic!(
-                                    "fsync error (data_sync_retry=off): {:?}",
-                                    sync_c.get_error()
-                                );
-                            }
-                            return Err(LimboError::CompletionError(CompletionError::IOError(
-                                std::io::ErrorKind::Other,
-                                "sync",
-                            ))
-                            .into());
-                        }
-                        commit_info.pending_sync = None;
-                    }
-                    let mut commit_info = self.commit_info.write();
-                    if commit_info.prepared_frames.is_empty() {
-                        // Nothing to publish: the frames this fsync covered
-                        // published themselves via finish_append_frames_commit()
-                        // when they were appended.
-                        return Ok(IOResult::Done(()));
-                    }
-                    commit_info.state = CommitState::WalCommitDone;
+                    self.commit_phase_wait_sync(wal, sync_mode, data_sync_retry)
                 }
-                CommitState::WalCommitDone => {
-                    // all I/O complete, NOW it's safe to advance WAL state
-                    let mut commit_info = self.commit_info.write();
-                    wal.commit_prepared_frames(&commit_info.prepared_frames);
-                    wal.finalize_committed_pages(&commit_info.prepared_frames);
-                    wal.finish_append_frames_commit()?;
-                    self.dirty_pages.write().clear();
-                    commit_info.prepared_frames.clear();
-
-                    let need_checkpoint = allowed_auto_actions.contains(WalAutoActions::Checkpoint)
-                        && wal.should_checkpoint(checkpoint_threshold);
-                    if need_checkpoint {
-                        commit_info.state = CommitState::AutoCheckpoint;
-                    }
-                    return Ok(IOResult::Done(()));
-                }
+                CommitState::WalCommitDone => self.commit_phase_wal_commit_done(
+                    wal,
+                    allowed_auto_actions,
+                    checkpoint_threshold,
+                ),
                 CommitState::AutoCheckpoint => panic!("checkpoint must be handled externally"),
+            };
+            match step? {
+                IOResult::Done(Some(())) => return Ok(IOResult::Done(())),
+                IOResult::Done(None) => {}
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
             }
         }
+    }
+
+    /// One step of commit_wal_inner in CommitState::PrepareWal. It returns `Done(None)` when
+    /// commit_wal_inner must run the step of the next state, and `Done(Some(()))` when the
+    /// commit is done.
+    fn commit_phase_prepare_wal(&self, wal: &Arc<dyn Wal>) -> IOResultOr<Option<()>> {
+        let page_sz = self.get_page_size_unchecked();
+        let c = wal.prepare_wal_start(page_sz)?;
+        let Some(c) = c else {
+            self.commit_info.write().state = CommitState::GetDbSize;
+            return Ok(IOResult::Done(None));
+        };
+        self.commit_info.write().state = CommitState::PrepareWalSync;
+        if !c.succeeded() {
+            io_yield_one!(c);
+        }
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::PrepareWalSync.
+    fn commit_phase_prepare_wal_sync(&self, wal: &Arc<dyn Wal>) -> IOResultOr<Option<()>> {
+        let c = wal.prepare_wal_finish(self.get_sync_type())?;
+        self.commit_info.write().state = CommitState::GetDbSize;
+        if !c.succeeded() {
+            io_yield_one!(c);
+        }
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::GetDbSize.
+    fn commit_phase_get_db_size(&self) -> IOResultOr<Option<()>> {
+        let db_size = return_if_io!(self.with_header(|h| h.database_size));
+        self.commit_info.write().state = CommitState::ScanAndIssueReads {
+            db_size: db_size.get(),
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::ScanAndIssueReads.
+    fn commit_phase_scan_and_issue_reads(&self, db_size: u32) -> IOResultOr<Option<()>> {
+        let mut commit_info = self.commit_info.write();
+        let dirty_pages = self.dirty_pages.read();
+
+        if dirty_pages.is_empty() {
+            // No dirty pages to flush, but that does not mean the
+            // WAL is clean: frames written through
+            // write_frame_raw() bypass dirty-page tracking, and
+            // callers (e.g. the sync engine ending a raw-insert
+            // session) treat this commit as their durability
+            // barrier. WaitSync fsyncs if the WAL is dirty.
+            commit_info.state = CommitState::WaitSync;
+            return Ok(IOResult::Done(None));
+        }
+        commit_info.initialize(dirty_pages.len() as usize);
+        let mut cache = self.page_cache.write();
+
+        for page_id in dirty_pages.iter() {
+            let page_id = page_id as usize;
+            let page_key = PageCacheKey::new(page_id);
+            if cache.peek(&page_key, false).is_some() {
+                commit_info.page_sources.push(PageSource::Cached(page_id));
+            } else {
+                let group = commit_info
+                    .group
+                    .as_mut()
+                    .expect("initialize() created the group");
+                let (page, _completion) =
+                    self.read_page_no_cache(page_id as i64, None, false, Some(group))?;
+                commit_info.page_sources.push(PageSource::Evicted(page));
+            }
+        }
+        drop(cache);
+        drop(dirty_pages);
+        let issued_reads = !commit_info
+            .group
+            .as_ref()
+            .expect("initialize() created the group")
+            .is_empty();
+        if issued_reads {
+            // WaitBatchedReads also catches a read that failed
+            // before we got here: the group keeps its error.
+            commit_info.state = CommitState::WaitBatchedReads { db_size };
+            return Ok(IOResult::Done(None));
+        }
+        commit_info.state = CommitState::PrepareFrames { db_size };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::WaitBatchedReads.
+    fn commit_phase_wait_batched_reads(&self, db_size: u32) -> IOResultOr<Option<()>> {
+        let reads = self.commit_completion();
+        if !reads.finished() {
+            io_yield_one!(reads);
+        }
+        let mut commit_info = self.commit_info.write();
+        if !reads.succeeded() {
+            return Err(LimboError::CompletionError(
+                reads
+                    .get_error()
+                    .unwrap_or(CompletionError::IOError(std::io::ErrorKind::Other, "read")),
+            )
+            .into());
+        }
+        // All reads complete and successful, proceed to frame preparation
+        commit_info.completion_group = None;
+        commit_info.state = CommitState::PrepareFrames { db_size };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::PrepareFrames.
+    fn commit_phase_prepare_frames(
+        &self,
+        wal: &Arc<dyn Wal>,
+        db_size: u32,
+    ) -> IOResultOr<Option<()>> {
+        let page_sz = self.get_page_size_unchecked();
+        let mut commit_info = self.commit_info.write();
+        let mut cache = self.page_cache.write();
+
+        'inner: loop {
+            let cursor = commit_info.page_source_cursor;
+            if cursor >= commit_info.page_sources.len() {
+                break 'inner;
+            }
+
+            let total = commit_info.page_sources.len();
+            let is_last = cursor + 1 >= total;
+            // Linear consumption, no lookup required
+            let page = match &commit_info.page_sources[cursor] {
+                PageSource::Cached(page_id) => {
+                    let page_key = PageCacheKey::new(*page_id);
+                    cache
+                        .get(&page_key)?
+                        .expect("page evicted between scan and prepare")
+                }
+                PageSource::Evicted(page) => page.clone(),
+            };
+            // Defensive check: prepare_frames will read page contents,
+            // which panics if the buffer is not loaded. If we got here
+            // with an unloaded page (e.g. an evicted dirty page whose
+            // backing WAL frame was truncated by a savepoint rollback),
+            // surface an internal error instead of panicking.
+            if !page.is_loaded() {
+                return Err(LimboError::InternalError(format!(
+                    "dirty page {} has no buffer loaded at commit time",
+                    page.get().id()
+                ))
+                .into());
+            }
+            turso_assert!(
+                page.get().overflow_cells.is_empty(),
+                "dirty page still has overflow cells at commit time",
+                { "page_id": page.get().id() }
+            );
+            commit_info.page_source_cursor += 1;
+            commit_info.collected_pages.push(page);
+
+            if commit_info.collected_pages.len() == IOV_MAX || is_last {
+                self.prepare_collected_frames(&mut commit_info, wal, page_sz, db_size, is_last)?;
+            }
+        }
+        drop(cache);
+        if commit_info.prepared_frames.is_empty() {
+            turso_assert!(
+                self.dirty_pages.read().is_empty(),
+                "dirty pages must be empty if no frames prepared"
+            );
+            return Ok(IOResult::Done(Some(())));
+        }
+        // Submit all WAL writes
+        let wal_file = wal.wal_file()?;
+        let mut batch = WriteBatch::new(wal_file);
+        for prepared in &commit_info.prepared_frames {
+            batch.writev(prepared.offset, &prepared.bufs);
+        }
+        let mut group = CompletionGroup::new(|_| {});
+        batch.submit(Some(&mut group))?;
+        commit_info.group = Some(group);
+        commit_info.completion_group = None;
+        commit_info.state = CommitState::WaitWrites;
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::WaitWrites.
+    fn commit_phase_wait_writes(&self) -> IOResultOr<Option<()>> {
+        let writes = self.commit_completion();
+        if !writes.finished() {
+            io_yield_one!(writes);
+        }
+        let mut commit_info = self.commit_info.write();
+        if !writes.succeeded() {
+            commit_info.completion_group = None;
+            commit_info.prepared_frames.clear();
+            return Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "write",
+            ))
+            .into());
+        }
+        commit_info.completion_group = None;
+        // All writes complete; WaitSync submits the WAL fsync if
+        // one is owed.
+        commit_info.state = CommitState::WaitSync;
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::WaitSync.
+    fn commit_phase_wait_sync(
+        &self,
+        wal: &Arc<dyn Wal>,
+        sync_mode: SyncMode,
+        data_sync_retry: bool,
+    ) -> IOResultOr<Option<()>> {
+        // A pending fsync means a previous entry into this state
+        // already submitted it; wait on it instead of submitting
+        // a second one.
+        let pending = self.commit_info.read().pending_sync.clone();
+        let need_fsync = !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
+        let sync_c = match pending {
+            Some(c) => Some(c),
+            None if sync_mode == SyncMode::Full && need_fsync => {
+                let sync_c = wal.sync(self.get_sync_type())?;
+                self.commit_info.write().pending_sync = Some(sync_c.clone());
+                Some(sync_c)
+            }
+            None => None,
+        };
+        if let Some(sync_c) = sync_c {
+            // Wait for fsync to complete
+            if !sync_c.finished() {
+                io_yield_one!(sync_c);
+            }
+            // Check for fsync error as we might need to panic on data_sync_retry=off
+            let mut commit_info = self.commit_info.write();
+            if !sync_c.succeeded() {
+                commit_info.pending_sync = None;
+                commit_info.prepared_frames.clear();
+
+                if !data_sync_retry {
+                    panic!(
+                        "fsync error (data_sync_retry=off): {:?}",
+                        sync_c.get_error()
+                    );
+                }
+                return Err(LimboError::CompletionError(CompletionError::IOError(
+                    std::io::ErrorKind::Other,
+                    "sync",
+                ))
+                .into());
+            }
+            commit_info.pending_sync = None;
+        }
+        let mut commit_info = self.commit_info.write();
+        if commit_info.prepared_frames.is_empty() {
+            // Nothing to publish: the frames this fsync covered
+            // published themselves via finish_append_frames_commit()
+            // when they were appended.
+            return Ok(IOResult::Done(Some(())));
+        }
+        commit_info.state = CommitState::WalCommitDone;
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of commit_wal_inner in CommitState::WalCommitDone.
+    fn commit_phase_wal_commit_done(
+        &self,
+        wal: &Arc<dyn Wal>,
+        allowed_auto_actions: WalAutoActions,
+        checkpoint_threshold: u32,
+    ) -> IOResultOr<Option<()>> {
+        // all I/O complete, NOW it's safe to advance WAL state
+        let mut commit_info = self.commit_info.write();
+        wal.commit_prepared_frames(&commit_info.prepared_frames);
+        wal.finalize_committed_pages(&commit_info.prepared_frames);
+        wal.finish_append_frames_commit()?;
+        self.dirty_pages.write().clear();
+        commit_info.prepared_frames.clear();
+
+        let need_checkpoint = allowed_auto_actions.contains(WalAutoActions::Checkpoint)
+            && wal.should_checkpoint(checkpoint_threshold);
+        if need_checkpoint {
+            commit_info.state = CommitState::AutoCheckpoint;
+        }
+        Ok(IOResult::Done(Some(())))
     }
 
     /// Prepare collected pages as WAL frames without submitting I/O.
