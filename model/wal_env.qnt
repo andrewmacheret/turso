@@ -25,7 +25,8 @@ module wal_env {
   type Ghost = { frames: int -> Frame, ntxn: int, committed: Set[int], acked: Set[int], rolled: Set[int],
                  errored: Set[int], tpages: int -> Set[int], bf_upto: int, bf_seq: int,
                  lost_acked: bool, rolled_recovered: bool, torn_accepted: bool,
-                 ack_with_lost: bool, ck_owner: str, ck_kind: CoordinationCheckpointGuardKind }
+                 ack_with_lost: bool, ck_owner: str, ck_kind: CoordinationCheckpointGuardKind,
+                 crashed: bool, errored_partial: bool }
 
   pure val CheckpointResult_NONE: CheckpointResult = { wal_max_frame: 0, wal_total_backfilled: 0,
     wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer },
@@ -66,7 +67,7 @@ module wal_env {
     gh' = { frames: Map(), ntxn: 0, committed: Set(0), acked: Set(), rolled: Set(), errored: Set(),
             tpages: Map(), bf_upto: 0, bf_seq: 0, lost_acked: false, rolled_recovered: false,
             torn_accepted: false, ack_with_lost: false, ck_owner: "",
-            ck_kind: CoordinationCheckpointGuardKind_Read0 },
+            ck_kind: CoordinationCheckpointGuardKind_Read0, crashed: false, errored_partial: false },
     drv' = CONNS.mapBy(_ => IDLE),
   }
 
@@ -280,6 +281,10 @@ module wal_env {
                       gh.acked.exists(t => gh.tpages.get(t).exists(p => pv.get(p) < t)))
               .with("rolled_recovered", gh.rolled_recovered or PAGES.exists(p => gh.rolled.contains(pv.get(p))))
               .with("torn_accepted", gh.torn_accepted or 1.to(lc).exists(f => not(wal_whole(s.durable, f))))
+              .with("errored_partial", gh.errored_partial or gh.errored.exists(t => ctx.contains(t) and
+                      not(1.to(lc).exists(f => gh.frames.get(wal_wid(s.durable, f)).txn == t
+                                               and gh.frames.get(wal_wid(s.durable, f)).commit))))
+              .with("crashed", true)
               .with("committed", gh.acked.union(ctx).union(Set(0)))
               .with("bf_upto", 0).with("ck_owner", ""),
       drv' = CONNS.mapBy(_ => IDLE),

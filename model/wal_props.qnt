@@ -36,7 +36,17 @@ module wal_props {
 
   // Rollback discards uncommitted frames: no reader sees them and no recovery brings them back.
   val RollbackDiscards = not(gh.rolled_recovered) and readers.forall(c =>
-    window(c).forall(f => not(gh.rolled.union(gh.errored).contains(frame(f).txn))))
+    window(c).forall(f => not(gh.rolled.contains(frame(f).txn))))
+
+  // Before any crash, no reader sees a frame of a transaction whose commit failed.
+  val ErroredInvisibleBeforeCrash = gh.crashed or readers.forall(c =>
+    window(c).forall(f => not(gh.errored.contains(frame(f).txn))))
+
+  // A failed commit can be durable, so recovery can bring it back. It brings it back as a
+  // whole: with its commit frame, and readers see it only as a committed transaction.
+  val ErroredWholeAfterCrash = not(gh.errored_partial) and readers.forall(c =>
+    window(c).forall(f => not(gh.errored.contains(frame(f).txn))
+                          or gh.committed.contains(frame(f).txn)))
 
   // After an fsync error, no commit reports success while a frame of its WAL range is
   // only in the cache and marked clean.
@@ -56,5 +66,6 @@ module wal_props {
   val WitCrashAfterAck = gh.acked.size() > 0 and fs.cache == fs.durable and bf_upto_now == 0
 
   val All = and { CodeAssertsHold, ReaderSeesSnapshot, CkptBelowReadMarks, AckedSurvivesCrash,
-                  RollbackDiscards, NoAckAfterSyncErr, RecoveryRejectsTorn }
+                  RollbackDiscards, ErroredInvisibleBeforeCrash, ErroredWholeAfterCrash,
+                  NoAckAfterSyncErr, RecoveryRejectsTorn }
 }
