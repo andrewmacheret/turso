@@ -487,18 +487,23 @@ impl TursoRwLock {
 
 /// Represents a batch of WAL frames which will be appended to the log
 /// with a `pwritev` call and then sync'd to disk.
+#[quint(record)]
 pub struct PreparedFrames {
     /// File offset for the first frame
     pub offset: u64,
     /// Serialized frame buffers
+    #[quint(skip)]
     pub bufs: Vec<Arc<Buffer>>,
     /// Per-frame metadata: (page_ref, frame_id, cumulative_checksum)
+    #[quint(skip)]
     pub metadata: Vec<(PageRef, u64, (u32, u32))>,
     /// Checksum after all frames in this batch
+    #[quint(skip)]
     pub final_checksum: (u32, u32),
     /// Max frame ID after this batch
     pub final_max_frame: u64,
     /// Epoch at preparation time
+    #[quint(skip)]
     pub epoch: u32,
 }
 
@@ -762,9 +767,11 @@ pub trait Wal: Debug + Send + Sync {
     fn prepare_wal_finish(&self, sync_type: FileSyncType) -> Result<Completion>;
 
     /// Prepare a batch of WAL frames for durable commit/append to the log.
+    /// `frame_count` is the number of pages in `pages`.
     fn prepare_frames(
         &self,
         pages: &[PageRef],
+        frame_count: usize,
         page_sz: PageSize,
         db_size_on_commit: Option<u32>,
         prev: Option<&PreparedFrames>,
@@ -4711,20 +4718,23 @@ impl Wal for WalFile {
     /// multiple batches in a single transaction, pass the previous batch via `prev`
     /// to continue the chain. For the first batch, pass `None` to start from
     /// the committed WAL state.
+    #[quint(inline)]
     fn prepare_frames(
         &self,
         pages: &[PageRef],
+        frame_count: usize,
         page_sz: PageSize,
         db_size_on_commit: Option<u32>,
         prev: Option<&PreparedFrames>,
     ) -> Result<PreparedFrames> {
+        turso_assert!(frame_count > 0, "prepare_frames requires at least one page");
         turso_assert!(
-            !pages.is_empty(),
-            "prepare_frames requires at least one page"
+            frame_count <= IOV_MAX,
+            "supported up to IOV_MAX pages at once"
         );
         turso_assert!(
-            pages.len() <= IOV_MAX,
-            "supported up to IOV_MAX pages at once"
+            pages.len() == frame_count,
+            "frame_count must be the number of pages"
         );
         turso_assert!(
             self.coordination.wal_is_initialized(),
@@ -4743,7 +4753,7 @@ impl Wal for WalFile {
         // Either chain from previous batch of PreparedFrames or use committed WAL state.
         // For the first batch, also check the authority's max_frame to handle
         // cross-process WAL restarts where our local max_frame is stale.
-        let (mut rolling_checksum, mut next_frame_id) = match prev {
+        let (mut rolling_checksum, next_frame_id) = match prev {
             Some(p) => (p.final_checksum, p.final_max_frame + 1),
             None => {
                 let snapshot = self.load_coordination_snapshot();
@@ -4794,56 +4804,31 @@ impl Wal for WalFile {
         }
 
         let first_frame_id = next_frame_id;
-
-        let mut bufs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
-        let mut metadata = Vec::with_capacity(pages.len());
-        let page_transform = self.io_ctx.read().page_transform().clone();
-
-        for (idx, page) in pages.iter().enumerate() {
-            let page_id = page.get().id();
-            let plain = page.get_contents().as_ptr();
-
-            // if DB size is included for commit frame, it will need to be included only in the last frame of the batch.
-            // however it might not be present in this batch so we cannot assert its presence
-            let frame_db_size = if idx + 1 == pages.len() {
-                db_size_on_commit.unwrap_or(0)
-            } else {
-                0
-            };
-            let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
-            let (checksum, frame_buf) = Self::prepare_transformed_frame(
-                &self.buffer_pool,
-                &header,
-                rolling_checksum,
-                page_number,
-                frame_db_size,
-                plain,
-                &page_transform,
-            )?;
-            bufs.push(frame_buf);
-            metadata.push((page.clone(), next_frame_id, checksum));
-            rolling_checksum = checksum;
-            next_frame_id += 1;
-        }
+        let (bufs, metadata, final_checksum) = self.serialize_frames(
+            pages,
+            &header,
+            rolling_checksum,
+            first_frame_id,
+            db_size_on_commit,
+        )?;
         let offset = self.frame_offset(first_frame_id);
         Ok(PreparedFrames {
             offset,
             bufs,
             metadata,
-            final_checksum: rolling_checksum,
-            final_max_frame: next_frame_id - 1,
+            final_checksum,
+            final_max_frame: first_frame_id + frame_count as u64 - 1,
             epoch,
         })
     }
 
     /// For each prepared frame, update in-memory WAL index and rolling checksum.
     /// and advance max_frame to make frames visible to readers.
+    #[quint(inline)]
     fn commit_prepared_frames(&self, batches: &[PreparedFrames]) {
         for batch in batches {
-            for (page, frame_id, checksum) in &batch.metadata {
-                // Update WAL index mapping page -> frame
-                self.complete_append_frame(page.get().id() as u64, *frame_id, *checksum);
-            }
+            self.cache_prepared_frames(batch);
+            self.dirty.store(true, Ordering::Release);
             // Update rolling checksum
             self.set_last_checksum(batch.final_checksum);
             // Advance max_frame and make frames visible to readers
@@ -4853,6 +4838,7 @@ impl Wal for WalFile {
     }
 
     /// Mark pages clean and set WAL tags after durable commit.
+    #[quint(opaque)]
     fn finalize_committed_pages(&self, prepared: &[PreparedFrames]) {
         for batch in prepared {
             for (page, frame_id, _) in &batch.metadata {
@@ -5141,6 +5127,65 @@ impl WalFile {
     fn increment_checkpoint_epoch(&self) {
         let prev = self.coordination.bump_checkpoint_epoch();
         tracing::debug!("increment checkpoint epoch: prev={}", prev);
+    }
+
+    /// Serializes `pages` as consecutive WAL frames from `first_frame_id`. It returns the frame
+    /// buffers, the per-frame metadata and the checksum of the last frame.
+    #[quint(opaque)]
+    #[allow(clippy::type_complexity)]
+    fn serialize_frames(
+        &self,
+        pages: &[PageRef],
+        header: &WalHeader,
+        mut rolling_checksum: (u32, u32),
+        first_frame_id: u64,
+        db_size_on_commit: Option<u32>,
+    ) -> Result<(
+        Vec<Arc<Buffer>>,
+        Vec<(PageRef, u64, (u32, u32))>,
+        (u32, u32),
+    )> {
+        let mut next_frame_id = first_frame_id;
+        let mut bufs: Vec<Arc<Buffer>> = Vec::with_capacity(pages.len());
+        let mut metadata = Vec::with_capacity(pages.len());
+        let page_transform = self.io_ctx.read().page_transform().clone();
+
+        for (idx, page) in pages.iter().enumerate() {
+            let page_id = page.get().id();
+            let plain = page.get_contents().as_ptr();
+
+            // if DB size is included for commit frame, it will need to be included only in the last frame of the batch.
+            // however it might not be present in this batch so we cannot assert its presence
+            let frame_db_size = if idx + 1 == pages.len() {
+                db_size_on_commit.unwrap_or(0)
+            } else {
+                0
+            };
+            let page_number = u32::try_from(page_id).map_err(|_| LimboError::IntegerOverflow)?;
+            let (checksum, frame_buf) = Self::prepare_transformed_frame(
+                &self.buffer_pool,
+                header,
+                rolling_checksum,
+                page_number,
+                frame_db_size,
+                plain,
+                &page_transform,
+            )?;
+            bufs.push(frame_buf);
+            metadata.push((page.clone(), next_frame_id, checksum));
+            rolling_checksum = checksum;
+            next_frame_id += 1;
+        }
+        Ok((bufs, metadata, rolling_checksum))
+    }
+
+    /// Records the page of each frame of `batch` in the frame cache.
+    #[quint(opaque)]
+    fn cache_prepared_frames(&self, batch: &PreparedFrames) {
+        for (page, frame_id, _) in &batch.metadata {
+            self.coordination
+                .cache_frame(page.get().id() as u64, *frame_id);
+        }
     }
 
     #[quint(action)]
@@ -7049,7 +7094,13 @@ pub mod test {
         pages: &[PageRef],
     ) -> Vec<Vec<u8>> {
         let prepared = wal
-            .prepare_frames(pages, PageSize::new(page_size).unwrap(), Some(99), None)
+            .prepare_frames(
+                pages,
+                pages.len(),
+                PageSize::new(page_size).unwrap(),
+                Some(99),
+                None,
+            )
             .unwrap();
         let expected = pages
             .iter()
@@ -7087,6 +7138,7 @@ pub mod test {
         let prepared = wal
             .prepare_frames(
                 &[commit_page],
+                1,
                 PageSize::new(page_size).unwrap(),
                 Some(99),
                 None,
@@ -7329,6 +7381,7 @@ pub mod test {
         assert!(wal
             .prepare_frames(
                 &[source_page],
+                1,
                 PageSize::new(page_size).unwrap(),
                 Some(1),
                 None,
