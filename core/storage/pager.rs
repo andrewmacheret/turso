@@ -5271,357 +5271,446 @@ impl Pager {
             // This is important because we need to be careful not to e.g. clone and drop the checkpoint result which
             // causes a drop of CheckpointLocks prematurely and results in a panic.
             let phase = self.checkpoint_state.read().phase.clone();
-            match phase {
+            let step = match phase {
                 CheckpointPhase::NotCheckpointing => {
-                    let mut state = self.checkpoint_state.write();
-                    state.phase = CheckpointPhase::Checkpoint {
-                        mode,
-                        sync_mode,
-                        clear_page_cache,
-                    };
-                    state.mode = Some(mode);
-                    state.lock_source = lock_source;
+                    self.checkpoint_phase_start(mode, sync_mode, clear_page_cache, lock_source)
                 }
                 CheckpointPhase::Checkpoint {
                     mode,
                     sync_mode,
                     clear_page_cache,
-                } => {
-                    let checkpoint_lock_source = self.checkpoint_state.read().lock_source;
-                    let res = return_if_io!(match checkpoint_lock_source {
-                        CheckpointLockSource::Acquire => wal.checkpoint(self, mode, sync_mode),
-                        CheckpointLockSource::HeldByCaller => {
-                            wal.vacuum_checkpoint_with_held_lock(self, sync_mode)
-                        }
-                    });
-                    let mut state = self.checkpoint_state.write();
-                    if matches!(mode, CheckpointMode::Truncate { .. })
-                        // `should_truncate` will be true for successful truncate checkpoint
-                        && res.should_truncate()
-                    {
-                        state.phase = CheckpointPhase::TruncateDbFile {
-                            sync_mode,
-                            clear_page_cache,
-                            page1_invalidated: false,
-                        };
-                    } else if res.wal_checkpoint_backfilled == 0
-                        || sync_mode == crate::SyncMode::Off
-                    {
-                        state.phase = CheckpointPhase::Finalize { clear_page_cache };
-                    } else {
-                        state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
-                    }
-                    state.result = Some(res);
-                }
+                } => self.checkpoint_phase_checkpoint(wal, mode, sync_mode, clear_page_cache),
                 CheckpointPhase::TruncateDbFile {
                     sync_mode,
                     clear_page_cache,
                     page1_invalidated,
-                } => {
-                    let should_skip_truncate_db_file = {
-                        let state = self.checkpoint_state.read();
-                        turso_assert!(
-                            matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
-                            "mode should be truncate in CheckpointPhase::TruncateDbFile"
-                        );
-                        let result = state.result.as_ref().expect("result should be set");
-                        // Skip if we already sent truncate
-                        result.db_truncate_sent
-                    };
-
-                    if should_skip_truncate_db_file {
-                        let mut state = self.checkpoint_state.write();
-                        if sync_mode == crate::SyncMode::Off {
-                            // Skip DB sync, proceed to WAL truncation
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
-                        } else {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
-                            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
-                        }
-                        continue;
-                    }
-                    // Invalidate page 1 (header) in cache before reading - checkpoint potentially wrote pages
-                    // directly to DB file from the WAL, so the checkpointer connections' page 1 may have stale database_size.
-                    if !page1_invalidated {
-                        let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
-                        self.page_cache.write().delete(page1_key)?;
-                        let mut state = self.checkpoint_state.write();
-                        state.phase = CheckpointPhase::TruncateDbFile {
-                            sync_mode,
-                            clear_page_cache,
-                            page1_invalidated: true,
-                        };
-                    }
-
-                    // Truncate the database file unless already at correct size
-                    let db_size =
-                        return_if_io!(self.with_header(|header| header.database_size)).get();
-                    let page_size = self.get_page_size().unwrap_or_default();
-                    let expected = db_size as u64 * page_size.get() as u64;
-                    let should_skip_db_truncate = match self.db_file.size() {
-                        Ok(current_size) => expected >= current_size,
-                        Err(err) => {
-                            // e.g. file.size() is not supported in web worker environment, so we should
-                            // skip the truncate if we can't check the size.
-                            tracing::debug!(
-                                "checkpoint(TRUNCATE): db_file.size unavailable, skipping db truncate pre-check: {err}"
-                            );
-                            true
-                        }
-                    };
-                    if should_skip_db_truncate {
-                        // No DB truncation needed (or unsupported size pre-check), move to next phase.
-                        let mut state = self.checkpoint_state.write();
-                        if sync_mode == crate::SyncMode::Off {
-                            // Skip DB sync, proceed to WAL truncation
-                            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
-                        } else {
-                            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
-                            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
-                        }
-                        continue;
-                    }
-                    let c = self.db_file.truncate(
-                        expected as usize,
-                        Completion::new_trunc(move |_| {
-                            tracing::trace!(
-                                "Database file truncated to expected size: {} bytes",
-                                expected
-                            );
-                        }),
-                    )?;
-                    self.checkpoint_state
-                        .write()
-                        .result
-                        .as_mut()
-                        .expect("result should be set")
-                        .db_truncate_sent = true;
-                    io_yield_one!(c);
-                }
+                } => self.checkpoint_phase_truncate_db_file(
+                    sync_mode,
+                    clear_page_cache,
+                    page1_invalidated,
+                ),
                 CheckpointPhase::SyncDbFile { clear_page_cache } => {
-                    let need_sync_db_file = {
-                        let state = self.checkpoint_state.read();
-                        let result = state.result.as_ref().expect("result should be set");
-                        !result.db_sync_sent
-                    };
-
-                    if !need_sync_db_file {
-                        turso_assert!(
-                            !self.syncing.load(Ordering::SeqCst),
-                            "syncing should be done"
-                        );
-                        self.checkpoint_state.write().phase =
-                            self.next_post_sync_checkpoint_phase(clear_page_cache);
-                        continue;
-                    }
-
-                    let c = sqlite3_ondisk::begin_sync(
-                        self.db_file.as_ref(),
-                        self.syncing.clone(),
-                        self.get_sync_type(),
-                    )?;
-                    self.checkpoint_state
-                        .write()
-                        .result
-                        .as_mut()
-                        .expect("result should be set")
-                        .db_sync_sent = true;
-                    io_yield_one!(c);
+                    self.checkpoint_phase_sync_db_file(clear_page_cache)
                 }
                 CheckpointPhase::ReadDbIdentity {
                     clear_page_cache,
-                    mut read,
-                } => {
-                    if read.completion.is_none() {
-                        let header_buf = read.header_buf.clone();
-                        let bytes_read = read.bytes_read.clone();
-                        let completion = Completion::new_read(header_buf, {
-                            Box::new(move |res| {
-                                if let Ok((_buf, count)) = res {
-                                    bytes_read.store(count as usize, Ordering::Release);
-                                }
-                                None
-                            })
-                        });
-                        let c = if read.read_page {
-                            self.db_file.read_page(
-                                DatabaseHeader::PAGE_ID,
-                                &self.io_ctx.read(),
-                                completion,
-                            )?
-                        } else {
-                            self.db_file.read_header(completion)?
-                        };
-                        read.completion = Some(c.clone());
-                        self.checkpoint_state.write().phase = CheckpointPhase::ReadDbIdentity {
-                            clear_page_cache,
-                            read,
-                        };
-                        io_yield_one!(c);
-                    }
-
-                    let completion = read
-                        .completion
-                        .as_ref()
-                        .expect("database identity read completion should be set");
-                    if !completion.finished() {
-                        io_yield_one!(completion.clone());
-                    }
-                    if !completion.succeeded() {
-                        return Err(completion
-                            .get_error()
-                            .expect("finished database identity read should have an error")
-                            .into());
-                    }
-                    let bytes_read = read.bytes_read.load(Ordering::Acquire);
-                    turso_assert!(
-                        bytes_read != usize::MAX,
-                        "successful database identity read must record the byte count"
-                    );
-                    if read.read_page && bytes_read != read.header_buf.len() {
-                        return Err(CompletionError::ShortRead {
-                            page_idx: DatabaseHeader::PAGE_ID,
-                            expected: read.header_buf.len(),
-                            actual: bytes_read,
-                        }
-                        .into());
-                    }
-                    if bytes_read < DatabaseHeader::SIZE {
-                        return Err(LimboError::Corrupt(
-                            "database header unreadable after checkpoint sync".into(),
-                        )
-                        .into());
-                    }
-                    let (db_size_pages, db_header_crc32c) =
-                        super::wal::database_identity_from_header_bytes(
-                            &read.header_buf.as_slice()[..DatabaseHeader::SIZE],
-                        )?;
-                    if let Some(c) = wal.install_durable_backfill_proof(
-                        read.max_frame,
-                        db_size_pages,
-                        db_header_crc32c,
-                        self.get_sync_type(),
-                    )? {
-                        self.checkpoint_state.write().phase = CheckpointPhase::SyncBackfillProof {
-                            clear_page_cache,
-                            max_frame: read.max_frame,
-                        };
-                        io_yield_one!(c);
-                    }
-                    self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
-                        clear_page_cache,
-                        max_frame: read.max_frame,
-                    };
-                    continue;
-                }
+                    read,
+                } => self.checkpoint_phase_read_db_identity(wal, clear_page_cache, read),
                 CheckpointPhase::SyncBackfillProof {
                     clear_page_cache,
                     max_frame,
-                } => {
-                    self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
-                        clear_page_cache,
-                        max_frame,
-                    };
-                    continue;
-                }
+                } => self.checkpoint_phase_sync_backfill_proof(clear_page_cache, max_frame),
                 CheckpointPhase::PublishBackfill {
                     clear_page_cache,
                     max_frame,
-                } => {
-                    {
-                        let state = self.checkpoint_state.read();
-                        let result = state.result.as_ref().expect("result should be set");
-                        turso_assert!(
-                            result.wal_checkpoint_backfilled > 0,
-                            "PublishBackfill phase requires frames backfilled during checkpoint",
-                            {
-                                "publish_backfill": max_frame,
-                                "wal_max_frame": result.wal_max_frame,
-                                "wal_total_backfilled": result.wal_total_backfilled,
-                                "wal_checkpoint_backfilled": result.wal_checkpoint_backfilled
-                            }
-                        );
-                        turso_assert!(
-                            max_frame == result.wal_total_backfilled,
-                            "PublishBackfill target must match checkpoint result",
-                            {
-                                "publish_backfill": max_frame,
-                                "wal_total_backfilled": result.wal_total_backfilled
-                            }
-                        );
-                        turso_assert!(
-                            result.wal_total_backfilled <= result.wal_max_frame,
-                            "checkpoint result cannot backfill beyond WAL max frame",
-                            {
-                                "wal_total_backfilled": result.wal_total_backfilled,
-                                "wal_max_frame": result.wal_max_frame
-                            }
-                        );
-                    }
-                    wal.publish_backfill(max_frame);
-                    let next_phase = {
-                        let state = self.checkpoint_state.read();
-                        if matches!(state.mode, Some(CheckpointMode::Truncate { .. })) {
-                            CheckpointPhase::TruncateWalFile { clear_page_cache }
-                        } else {
-                            CheckpointPhase::Finalize { clear_page_cache }
-                        }
-                    };
-                    self.checkpoint_state.write().phase = next_phase;
-                    continue;
-                }
+                } => self.checkpoint_phase_publish_backfill(wal, clear_page_cache, max_frame),
                 CheckpointPhase::TruncateWalFile { clear_page_cache } => {
-                    // Truncate WAL file after DB is safely synced - this ensures data durability.
-                    // If crash occurred after WAL truncate but before DB sync, data would be lost.
-                    let need_wal_truncate = {
-                        let state = self.checkpoint_state.read();
-                        turso_assert!(
-                            matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
-                            "mode should be truncate in CheckpointPhase::TruncateWalFile"
-                        );
-                        let result = state.result.as_ref().expect("result should be set");
-                        !result.wal_truncate_sent || !result.wal_sync_sent
-                    };
-
-                    if !need_wal_truncate {
-                        self.checkpoint_state.write().phase =
-                            CheckpointPhase::Finalize { clear_page_cache };
-                        continue;
-                    }
-
-                    // Call WAL truncate
-                    return_if_io!(wal.truncate_wal(
-                        self.checkpoint_state
-                            .write()
-                            .result
-                            .as_mut()
-                            .expect("result should be set"),
-                        self.get_sync_type(),
-                    ));
+                    self.checkpoint_phase_truncate_wal_file(wal, clear_page_cache)
                 }
                 CheckpointPhase::Finalize { clear_page_cache } => {
-                    let mut state = self.checkpoint_state.write();
-                    let mut res = state.result.take().expect("result should be set");
-                    state.phase = CheckpointPhase::NotCheckpointing;
-                    state.mode = None;
-                    state.lock_source = CheckpointLockSource::Acquire;
-
-                    // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
-                    if clear_page_cache {
-                        self.invalidate_all_cursors();
-                        self.page_cache.write().clear(false).map_err(|e| {
-                            res.release_guard();
-                            LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
-                        })?;
-                    }
-
-                    // Release checkpoint guard
-                    res.release_guard();
-
-                    return Ok(IOResult::Done(res));
+                    self.checkpoint_phase_finalize(clear_page_cache)
                 }
+            };
+            match step? {
+                IOResult::Done(Some(r)) => return Ok(IOResult::Done(r)),
+                IOResult::Done(None) => {}
+                IOResult::IO(io) => return Ok(IOResult::IO(io)),
             }
         }
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::NotCheckpointing. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_start(
+        &self,
+        mode: CheckpointMode,
+        sync_mode: crate::SyncMode,
+        clear_page_cache: bool,
+        lock_source: CheckpointLockSource,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let mut state = self.checkpoint_state.write();
+        state.phase = CheckpointPhase::Checkpoint {
+            mode,
+            sync_mode,
+            clear_page_cache,
+        };
+        state.mode = Some(mode);
+        state.lock_source = lock_source;
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::Checkpoint. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_checkpoint(
+        &self,
+        wal: &Arc<dyn Wal>,
+        mode: CheckpointMode,
+        sync_mode: crate::SyncMode,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let checkpoint_lock_source = self.checkpoint_state.read().lock_source;
+        let res = return_if_io!(match checkpoint_lock_source {
+            CheckpointLockSource::Acquire => wal.checkpoint(self, mode, sync_mode),
+            CheckpointLockSource::HeldByCaller => {
+                wal.vacuum_checkpoint_with_held_lock(self, sync_mode)
+            }
+        });
+        let mut state = self.checkpoint_state.write();
+        if matches!(mode, CheckpointMode::Truncate { .. })
+            // `should_truncate` will be true for successful truncate checkpoint
+            && res.should_truncate()
+        {
+            state.phase = CheckpointPhase::TruncateDbFile {
+                sync_mode,
+                clear_page_cache,
+                page1_invalidated: false,
+            };
+        } else if res.wal_checkpoint_backfilled == 0 || sync_mode == crate::SyncMode::Off {
+            state.phase = CheckpointPhase::Finalize { clear_page_cache };
+        } else {
+            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
+        }
+        state.result = Some(res);
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::TruncateDbFile. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_truncate_db_file(
+        &self,
+        sync_mode: crate::SyncMode,
+        clear_page_cache: bool,
+        page1_invalidated: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let should_skip_truncate_db_file = {
+            let state = self.checkpoint_state.read();
+            turso_assert!(
+                matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
+                "mode should be truncate in CheckpointPhase::TruncateDbFile"
+            );
+            let result = state.result.as_ref().expect("result should be set");
+            // Skip if we already sent truncate
+            result.db_truncate_sent
+        };
+
+        if should_skip_truncate_db_file {
+            let mut state = self.checkpoint_state.write();
+            if sync_mode == crate::SyncMode::Off {
+                // Skip DB sync, proceed to WAL truncation
+                state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
+            } else {
+                // Sync DB first, then SyncDbFile will transition to TruncateWalFile
+                state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
+            }
+            return Ok(IOResult::Done(None));
+        }
+        // Invalidate page 1 (header) in cache before reading - checkpoint potentially wrote pages
+        // directly to DB file from the WAL, so the checkpointer connections' page 1 may have stale database_size.
+        if !page1_invalidated {
+            let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
+            self.page_cache.write().delete(page1_key)?;
+            let mut state = self.checkpoint_state.write();
+            state.phase = CheckpointPhase::TruncateDbFile {
+                sync_mode,
+                clear_page_cache,
+                page1_invalidated: true,
+            };
+        }
+
+        // Truncate the database file unless already at correct size
+        let db_size = return_if_io!(self.with_header(|header| header.database_size)).get();
+        let page_size = self.get_page_size().unwrap_or_default();
+        let expected = db_size as u64 * page_size.get() as u64;
+        let should_skip_db_truncate = match self.db_file.size() {
+            Ok(current_size) => expected >= current_size,
+            Err(err) => {
+                // e.g. file.size() is not supported in web worker environment, so we should
+                // skip the truncate if we can't check the size.
+                tracing::debug!(
+                    "checkpoint(TRUNCATE): db_file.size unavailable, skipping db truncate pre-check: {err}"
+                );
+                true
+            }
+        };
+        if should_skip_db_truncate {
+            // No DB truncation needed (or unsupported size pre-check), move to next phase.
+            let mut state = self.checkpoint_state.write();
+            if sync_mode == crate::SyncMode::Off {
+                // Skip DB sync, proceed to WAL truncation
+                state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
+            } else {
+                // Sync DB first, then SyncDbFile will transition to TruncateWalFile
+                state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
+            }
+            return Ok(IOResult::Done(None));
+        }
+        let c = self.db_file.truncate(
+            expected as usize,
+            Completion::new_trunc(move |_| {
+                tracing::trace!(
+                    "Database file truncated to expected size: {} bytes",
+                    expected
+                );
+            }),
+        )?;
+        self.checkpoint_state
+            .write()
+            .result
+            .as_mut()
+            .expect("result should be set")
+            .db_truncate_sent = true;
+        io_yield_one!(c);
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::SyncDbFile. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_sync_db_file(
+        &self,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let need_sync_db_file = {
+            let state = self.checkpoint_state.read();
+            let result = state.result.as_ref().expect("result should be set");
+            !result.db_sync_sent
+        };
+
+        if !need_sync_db_file {
+            turso_assert!(
+                !self.syncing.load(Ordering::SeqCst),
+                "syncing should be done"
+            );
+            self.checkpoint_state.write().phase =
+                self.next_post_sync_checkpoint_phase(clear_page_cache);
+            return Ok(IOResult::Done(None));
+        }
+
+        let c = sqlite3_ondisk::begin_sync(
+            self.db_file.as_ref(),
+            self.syncing.clone(),
+            self.get_sync_type(),
+        )?;
+        self.checkpoint_state
+            .write()
+            .result
+            .as_mut()
+            .expect("result should be set")
+            .db_sync_sent = true;
+        io_yield_one!(c);
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::ReadDbIdentity. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_read_db_identity(
+        &self,
+        wal: &Arc<dyn Wal>,
+        clear_page_cache: bool,
+        mut read: PendingCheckpointDbIdentityRead,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        if read.completion.is_none() {
+            let header_buf = read.header_buf.clone();
+            let bytes_read = read.bytes_read.clone();
+            let completion = Completion::new_read(header_buf, {
+                Box::new(move |res| {
+                    if let Ok((_buf, count)) = res {
+                        bytes_read.store(count as usize, Ordering::Release);
+                    }
+                    None
+                })
+            });
+            let c = if read.read_page {
+                self.db_file
+                    .read_page(DatabaseHeader::PAGE_ID, &self.io_ctx.read(), completion)?
+            } else {
+                self.db_file.read_header(completion)?
+            };
+            read.completion = Some(c.clone());
+            self.checkpoint_state.write().phase = CheckpointPhase::ReadDbIdentity {
+                clear_page_cache,
+                read,
+            };
+            io_yield_one!(c);
+        }
+
+        let completion = read
+            .completion
+            .as_ref()
+            .expect("database identity read completion should be set");
+        if !completion.finished() {
+            io_yield_one!(completion.clone());
+        }
+        if !completion.succeeded() {
+            return Err(completion
+                .get_error()
+                .expect("finished database identity read should have an error")
+                .into());
+        }
+        let bytes_read = read.bytes_read.load(Ordering::Acquire);
+        turso_assert!(
+            bytes_read != usize::MAX,
+            "successful database identity read must record the byte count"
+        );
+        if read.read_page && bytes_read != read.header_buf.len() {
+            return Err(CompletionError::ShortRead {
+                page_idx: DatabaseHeader::PAGE_ID,
+                expected: read.header_buf.len(),
+                actual: bytes_read,
+            }
+            .into());
+        }
+        if bytes_read < DatabaseHeader::SIZE {
+            return Err(LimboError::Corrupt(
+                "database header unreadable after checkpoint sync".into(),
+            )
+            .into());
+        }
+        let (db_size_pages, db_header_crc32c) = super::wal::database_identity_from_header_bytes(
+            &read.header_buf.as_slice()[..DatabaseHeader::SIZE],
+        )?;
+        if let Some(c) = wal.install_durable_backfill_proof(
+            read.max_frame,
+            db_size_pages,
+            db_header_crc32c,
+            self.get_sync_type(),
+        )? {
+            self.checkpoint_state.write().phase = CheckpointPhase::SyncBackfillProof {
+                clear_page_cache,
+                max_frame: read.max_frame,
+            };
+            io_yield_one!(c);
+        }
+        self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
+            clear_page_cache,
+            max_frame: read.max_frame,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::SyncBackfillProof. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_sync_backfill_proof(
+        &self,
+        clear_page_cache: bool,
+        max_frame: u64,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        self.checkpoint_state.write().phase = CheckpointPhase::PublishBackfill {
+            clear_page_cache,
+            max_frame,
+        };
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::PublishBackfill. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_publish_backfill(
+        &self,
+        wal: &Arc<dyn Wal>,
+        clear_page_cache: bool,
+        max_frame: u64,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        {
+            let state = self.checkpoint_state.read();
+            let result = state.result.as_ref().expect("result should be set");
+            turso_assert!(
+                result.wal_checkpoint_backfilled > 0,
+                "PublishBackfill phase requires frames backfilled during checkpoint",
+                {
+                    "publish_backfill": max_frame,
+                    "wal_max_frame": result.wal_max_frame,
+                    "wal_total_backfilled": result.wal_total_backfilled,
+                    "wal_checkpoint_backfilled": result.wal_checkpoint_backfilled
+                }
+            );
+            turso_assert!(
+                max_frame == result.wal_total_backfilled,
+                "PublishBackfill target must match checkpoint result",
+                {
+                    "publish_backfill": max_frame,
+                    "wal_total_backfilled": result.wal_total_backfilled
+                }
+            );
+            turso_assert!(
+                result.wal_total_backfilled <= result.wal_max_frame,
+                "checkpoint result cannot backfill beyond WAL max frame",
+                {
+                    "wal_total_backfilled": result.wal_total_backfilled,
+                    "wal_max_frame": result.wal_max_frame
+                }
+            );
+        }
+        wal.publish_backfill(max_frame);
+        let next_phase = {
+            let state = self.checkpoint_state.read();
+            if matches!(state.mode, Some(CheckpointMode::Truncate { .. })) {
+                CheckpointPhase::TruncateWalFile { clear_page_cache }
+            } else {
+                CheckpointPhase::Finalize { clear_page_cache }
+            }
+        };
+        self.checkpoint_state.write().phase = next_phase;
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::TruncateWalFile. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_truncate_wal_file(
+        &self,
+        wal: &Arc<dyn Wal>,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        // Truncate WAL file after DB is safely synced - this ensures data durability.
+        // If crash occurred after WAL truncate but before DB sync, data would be lost.
+        let need_wal_truncate = {
+            let state = self.checkpoint_state.read();
+            turso_assert!(
+                matches!(state.mode, Some(CheckpointMode::Truncate { .. })),
+                "mode should be truncate in CheckpointPhase::TruncateWalFile"
+            );
+            let result = state.result.as_ref().expect("result should be set");
+            !result.wal_truncate_sent || !result.wal_sync_sent
+        };
+
+        if !need_wal_truncate {
+            self.checkpoint_state.write().phase = CheckpointPhase::Finalize { clear_page_cache };
+            return Ok(IOResult::Done(None));
+        }
+
+        // Call WAL truncate
+        return_if_io!(wal.truncate_wal(
+            self.checkpoint_state
+                .write()
+                .result
+                .as_mut()
+                .expect("result should be set"),
+            self.get_sync_type(),
+        ));
+        Ok(IOResult::Done(None))
+    }
+
+    /// One step of checkpoint_inner in CheckpointPhase::Finalize. It returns `Done(None)`
+    /// when checkpoint_inner must run the step of the next phase.
+    fn checkpoint_phase_finalize(
+        &self,
+        clear_page_cache: bool,
+    ) -> IOResultOr<Option<CheckpointResult>> {
+        let mut state = self.checkpoint_state.write();
+        let mut res = state.result.take().expect("result should be set");
+        state.phase = CheckpointPhase::NotCheckpointing;
+        state.mode = None;
+        state.lock_source = CheckpointLockSource::Acquire;
+
+        // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
+        if clear_page_cache {
+            self.invalidate_all_cursors();
+            self.page_cache.write().clear(false).map_err(|e| {
+                res.release_guard();
+                LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
+            })?;
+        }
+
+        // Release checkpoint guard
+        res.release_guard();
+
+        Ok(IOResult::Done(Some(res)))
     }
 
     #[cfg(feature = "simulator")]
