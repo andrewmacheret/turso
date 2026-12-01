@@ -125,7 +125,7 @@ pub struct Constraint {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConstraintOperator {
     AstNativeOperator(ast::Operator),
-    Like { not: bool },
+    Like { op: ast::LikeOperator, not: bool },
     In { not: bool, estimated_values: f64 },
 }
 
@@ -467,8 +467,7 @@ fn estimate_selectivity(
         | ConstraintOperator::AstNativeOperator(ast::Operator::LessEquals) => params.sel_range,
         ConstraintOperator::AstNativeOperator(ast::Operator::Is) => params.sel_is_null,
         ConstraintOperator::AstNativeOperator(ast::Operator::IsNot) => params.sel_is_not_null,
-        ConstraintOperator::Like { not: false } => params.sel_like,
-        ConstraintOperator::Like { not: true } => params.sel_not_like,
+        ConstraintOperator::Like { op, not } => like_selectivity(op, not, params),
         ConstraintOperator::In {
             not,
             estimated_values,
@@ -1931,16 +1930,10 @@ fn estimate_bound_expr_selectivity(
         Expr::Like {
             not,
             lhs: _lhs,
-            op: _op,
+            op,
             rhs: _rhs,
             escape: _escape,
-        } => {
-            if *not {
-                params.sel_not_like
-            } else {
-                params.sel_like
-            }
-        }
+        } => like_selectivity(*op, *not, params),
         Expr::Unary(ast::UnaryOperator::Not, inner) => {
             1.0 - estimate_bound_expr_selectivity(
                 inner,
@@ -1951,6 +1944,18 @@ fn estimate_bound_expr_selectivity(
             )
         }
         _ => params.sel_other,
+    }
+}
+
+/// Selectivity of a `LIKE`, `GLOB`, `MATCH` or `REGEXP` term. The LIKE estimate
+/// applies to LIKE and GLOB only: SQLite handles both as the same kind of
+/// pattern match (`isLikeOrGlob`). MATCH and REGEXP call user functions with
+/// unknown behavior, so they get the estimate of any other term.
+fn like_selectivity(op: ast::LikeOperator, not: bool, params: &CostModelParams) -> f64 {
+    match (op, not) {
+        (ast::LikeOperator::Like | ast::LikeOperator::Glob, false) => params.sel_like,
+        (ast::LikeOperator::Like | ast::LikeOperator::Glob, true) => params.sel_not_like,
+        (ast::LikeOperator::Match | ast::LikeOperator::Regexp, _) => params.sel_other,
     }
 }
 

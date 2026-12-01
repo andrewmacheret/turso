@@ -51,11 +51,11 @@ pub fn as_binary_components(
             lhs,
             not,
             rhs,
-            op: _op,
+            op,
             escape: _escape,
         } => Ok(Some((
             lhs.as_ref(),
-            ConstraintOperator::Like { not: *not },
+            ConstraintOperator::Like { op: *op, not: *not },
             rhs.as_ref(),
         ))),
         _ => Ok(None),
