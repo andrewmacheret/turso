@@ -21,7 +21,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
-use syn::spanned::Spanned;
 use syn::{
     BinOp, Block, Expr, FnArg, Item, Lit, Member, Pat, RangeLimits, Signature, Stmt, Type, UnOp,
 };
@@ -586,6 +585,11 @@ enum Out {
 
 type Res = Vec<(Path, Out)>;
 
+/// The variables that a pattern binds.
+type Bindings = Vec<(String, Val)>;
+/// The bindings of a pattern match, or None when the pattern does not match.
+type Binds = Option<Bindings>;
+
 struct VarInfo {
     qty: String,
     rust_ty: Type,
@@ -812,19 +816,19 @@ impl<'a> Ex<'a> {
         }
     }
 
-    fn to_q(&mut self, v: &Val, dflt: Option<&str>) -> Option<String> {
+    fn q_text(&mut self, v: &Val, dflt: Option<&str>) -> Option<String> {
         Some(match v {
             Val::Q(e, _) => e.clone(),
             Val::Str(s) => format!("\"{s}\""),
             Val::Unit => "0".into(),
             Val::Tuple(vs) => {
-                let es: Option<Vec<String>> = vs.iter().map(|v| self.to_q(v, None)).collect();
+                let es: Option<Vec<String>> = vs.iter().map(|v| self.q_text(v, None)).collect();
                 format!("({})", es?.join(", "))
             }
-            Val::Rec(t, _) => return self.to_q_typed(v, &t.clone()),
+            Val::Rec(t, _) => return self.q_text_typed(v, &t.clone()),
             Val::Variant(c, pl) => {
                 let pq = match pl {
-                    Some(p) => Some(self.to_q(p, None)?),
+                    Some(p) => Some(self.q_text(p, None)?),
                     None => None,
                 };
                 let d = dflt.unwrap_or("0").to_string();
@@ -844,7 +848,7 @@ impl<'a> Ex<'a> {
 
     /// Quint text of `v`, a value of Rust type `ty` (as `rty` writes it). A std variant
     /// without a payload gets the default value of its payload type.
-    fn to_q_typed(&mut self, v: &Val, ty: &str) -> Option<String> {
+    fn q_text_typed(&mut self, v: &Val, ty: &str) -> Option<String> {
         match v {
             Val::Variant(c, pl) if matches!(c.as_str(), "Some" | "Ok" | "None" | "Err") => {
                 let inner = inner_ty(ty);
@@ -855,8 +859,8 @@ impl<'a> Ex<'a> {
                 Some(match c.as_str() {
                     "Some" | "Ok" => {
                         let pq = match (pl, &inner) {
-                            (Some(p), Some(i)) => self.to_q_typed(p, i)?,
-                            (Some(p), None) => self.to_q(p, None)?,
+                            (Some(p), Some(i)) => self.q_text_typed(p, i)?,
+                            (Some(p), None) => self.q_text(p, None)?,
                             (None, _) => d,
                         };
                         format!("{{ tag: \"{c}\", v: {pq} }}")
@@ -864,7 +868,7 @@ impl<'a> Ex<'a> {
                     "None" => format!("{{ tag: \"None\", v: {d} }}"),
                     _ => {
                         let tag = match pl {
-                            Some(p) => self.to_q(p, None)?,
+                            Some(p) => self.q_text(p, None)?,
                             None => "\"Err\"".into(),
                         };
                         format!("{{ tag: {tag}, v: {d} }}")
@@ -886,14 +890,14 @@ impl<'a> Ex<'a> {
                 let mut parts = vec![];
                 for (k, fv) in fs {
                     let q = match ftys.iter().find(|(n, _)| n == k) {
-                        Some((_, ft)) => self.to_q_typed(fv, &ft.clone())?,
-                        None => self.to_q(fv, None)?,
+                        Some((_, ft)) => self.q_text_typed(fv, &ft.clone())?,
+                        None => self.q_text(fv, None)?,
                     };
                     parts.push(format!("{k}: {q}"));
                 }
                 Some(format!("{{ {} }}", parts.join(", ")))
             }
-            _ => self.to_q(v, None),
+            _ => self.q_text(v, None),
         }
     }
 
@@ -904,12 +908,12 @@ impl<'a> Ex<'a> {
 
     /// Quint text of `v`. A std variant without a payload borrows its default payload from
     /// `like`, a value of the same type, so that every branch of a merge has one Quint type.
-    fn to_q_like(&mut self, v: &Val, like: Option<&Val>) -> Option<String> {
+    fn q_text_like(&mut self, v: &Val, like: Option<&Val>) -> Option<String> {
         let Val::Variant(c, pl) = v else {
-            return self.to_q(v, None);
+            return self.q_text(v, None);
         };
         if !matches!(c.as_str(), "Some" | "Ok" | "None" | "Err") {
-            return self.to_q(v, None);
+            return self.q_text(v, None);
         }
         let lp = match like {
             Some(Val::Variant(lc, Some(x))) if lc == "Some" || lc == "Ok" => Some((**x).clone()),
@@ -917,27 +921,21 @@ impl<'a> Ex<'a> {
             _ => None,
         };
         let d = match &lp {
-            Some(x) => self.to_q(x, None)?,
+            Some(x) => self.q_text(x, None)?,
             None => "0".into(),
         };
         Some(match (c.as_str(), pl) {
             ("Some" | "Ok", Some(p)) => {
-                format!("{{ tag: \"{c}\", v: {} }}", self.to_q_like(p, lp.as_ref())?)
+                format!(
+                    "{{ tag: \"{c}\", v: {} }}",
+                    self.q_text_like(p, lp.as_ref())?
+                )
             }
             ("Some" | "Ok", None) => format!("{{ tag: \"{c}\", v: {d} }}"),
             ("None", _) => format!("{{ tag: \"None\", v: {d} }}"),
-            (_, Some(e)) => format!("{{ tag: {}, v: {d} }}", self.to_q(e, None)?),
+            (_, Some(e)) => format!("{{ tag: {}, v: {d} }}", self.q_text(e, None)?),
             (_, None) => format!("{{ tag: \"Err\", v: {d} }}"),
         })
-    }
-
-    fn std_payload(&mut self, v: &Val) -> Option<String> {
-        match v {
-            Val::Variant(c, Some(p)) if c == "Some" || c == "Ok" => self.to_q(p, None),
-            Val::Variant(c, None) if c == "Ok" => Some("0".into()),
-            Val::Q(e, Some(t)) if t == "Option" || t == "Result" => Some(format!("{e}.v")),
-            _ => None,
-        }
     }
 
     /// Merge values that flow from disjoint paths: `if c0 then v0 else if c1 then v1 ... else vn`.
@@ -1015,7 +1013,7 @@ impl<'a> Ex<'a> {
         }
         let mut qs = vec![];
         for v in vs {
-            qs.push(self.to_q_like(v, like.as_ref())?);
+            qs.push(self.q_text_like(v, like.as_ref())?);
         }
         let mut acc = qs.last().unwrap().clone();
         for i in (0..qs.len() - 1).rev() {
@@ -1336,10 +1334,10 @@ impl<'a> Ex<'a> {
             _ => None,
         };
         let x = self
-            .to_q(&a, None)
+            .q_text(&a, None)
             .unwrap_or_else(|| self.fail(format!("operand {a:?}")));
         let y = self
-            .to_q(&b, None)
+            .q_text(&b, None)
             .unwrap_or_else(|| self.fail(format!("operand {b:?}")));
         let (s, arith) = match op {
             BinOp::Add(_) => ("+", true),
@@ -1399,7 +1397,7 @@ impl<'a> Ex<'a> {
             ));
         }
         let (xlo, xhi) = self.known_bits(x, "&");
-        let e = self.to_q(x, None).unwrap();
+        let e = self.q_text(x, None).unwrap();
         let a = if hi < xhi {
             format!("({e} % {})", pow2(hi))
         } else {
@@ -1423,7 +1421,7 @@ impl<'a> Ex<'a> {
         if bb.0 >= bb.1 {
             return a.clone();
         }
-        let (ea, eb) = (self.to_q(a, None).unwrap(), self.to_q(b, None).unwrap());
+        let (ea, eb) = (self.q_text(a, None).unwrap(), self.q_text(b, None).unwrap());
         if ba.1 <= bb.0 || bb.1 <= ba.0 {
             return self.with_bits(
                 format!("({ea} + {eb})"),
@@ -1455,7 +1453,7 @@ impl<'a> Ex<'a> {
         if k == 0 {
             return x.clone();
         }
-        let e = self.to_q(x, None).unwrap();
+        let e = self.q_text(x, None).unwrap();
         self.with_bits(
             format!("({e} / {})", pow2(k)),
             val_ty(x),
@@ -1473,7 +1471,7 @@ impl<'a> Ex<'a> {
         if k == 0 || lo >= hi {
             return x.clone();
         }
-        let e = self.to_q(x, None).unwrap();
+        let e = self.q_text(x, None).unwrap();
         if hi + k <= w {
             self.with_bits(format!("({e} * {})", pow2(k)), ty, (lo + k, hi + k))
         } else {
@@ -1780,7 +1778,7 @@ impl<'a> Ex<'a> {
             Expr::Block(b) => self.ev_block(p, &b.block),
             Expr::If(i) => {
                 let mut out = vec![];
-                let branches: Vec<(Path, bool, Vec<(String, Val)>)> = match &*i.cond {
+                let branches: Vec<(Path, bool, Bindings)> = match &*i.cond {
                     Expr::Let(l) => {
                         let mut v = vec![];
                         for (p, o) in self.ev(p, &l.expr) {
@@ -1993,7 +1991,7 @@ impl<'a> Ex<'a> {
                             ),
                             Val::Q(e, t) => {
                                 let v = self
-                                    .to_q(&vs[1], None)
+                                    .q_text(&vs[1], None)
                                     .unwrap_or_else(|| self.fail("store of opaque value"));
                                 Val::Q(self.hoist(format!("{e}.with(\"{fname}\", {v})")), t.clone())
                             }
@@ -2013,7 +2011,7 @@ impl<'a> Ex<'a> {
                         Val::Opaque => {}
                         Val::Var(vp) if self.plain(&vp.ty) => {
                             let v = self
-                                .to_q(&vs[1], None)
+                                .q_text(&vs[1], None)
                                 .unwrap_or_else(|| self.fail("store of opaque value"));
                             self.write_var(&mut p, &vp, v);
                         }
@@ -2363,7 +2361,7 @@ impl<'a> Ex<'a> {
                     .iter()
                     .map(|(pn, _)| {
                         let i = typed.iter().position(|t| t == pn).unwrap();
-                        s.to_q(&vs[i], None)
+                        s.q_text(&vs[i], None)
                             .unwrap_or_else(|| s.fail(format!("{qname}: opaque argument {pn}")))
                     })
                     .collect();
@@ -2507,19 +2505,19 @@ impl<'a> Ex<'a> {
                     let r = match m.as_str() {
                         "load" => Val::Q(s.hoist(cur), Some(base_ty)),
                         "store" => {
-                            let v = s.to_q(&vs[0], None).unwrap_or_else(|| s.fail("store of opaque value"));
+                            let v = s.q_text(&vs[0], None).unwrap_or_else(|| s.fail("store of opaque value"));
                             s.write_var(&mut p, &vp, v);
                             Val::Unit
                         }
                         "fetch_add" => {
                             let cur = s.hoist(cur);
-                            let v = s.to_q(&vs[0], None).unwrap();
+                            let v = s.q_text(&vs[0], None).unwrap();
                             s.write_var(&mut p, &vp, format!("{cur} + {v}"));
                             q(cur)
                         }
                         "fetch_sub" => {
                             let cur = s.hoist(cur);
-                            let v = s.to_q(&vs[0], None).unwrap();
+                            let v = s.q_text(&vs[0], None).unwrap();
                             s.write_var(&mut p, &vp, format!("{cur} - {v}"));
                             Val::Q(cur, Some(base_ty))
                         }
@@ -2528,14 +2526,14 @@ impl<'a> Ex<'a> {
                             let mask = int_lit(&vs[0]).unwrap_or_else(|| s.fail("fetch_and with a non-constant mask"));
                             let old = Val::Q(cur.clone(), Some(base_ty.clone()));
                             let new = s.bit_and(&old, mask);
-                            let new = s.to_q(&new, None).unwrap();
+                            let new = s.q_text(&new, None).unwrap();
                             s.write_var(&mut p, &vp, new);
                             old
                         }
                         "compare_exchange" => {
                             let cur = s.hoist(cur);
-                            let a = s.to_q(&vs[0], None).unwrap();
-                            let b = s.to_q(&vs[1], None).unwrap();
+                            let a = s.q_text(&vs[0], None).unwrap();
+                            let b = s.q_text(&vs[1], None).unwrap();
                             // An action is one atomic step, so a CAS against the value that
                             // this action loaded always succeeds.
                             if a == cur {
@@ -2560,9 +2558,9 @@ impl<'a> Ex<'a> {
                 }
                 let (a, b, incl) = ((**a).clone(), (**b).clone(), *incl);
                 self.with_vals(p, &args, move |s, p, vs| {
-                    let x = s.to_q(&vs[0], None).unwrap();
-                    let a = s.to_q(&a, None).unwrap();
-                    let b = s.to_q(&b, None).unwrap();
+                    let x = s.q_text(&vs[0], None).unwrap();
+                    let a = s.q_text(&a, None).unwrap();
+                    let b = s.q_text(&b, None).unwrap();
                     let op = if incl { "<=" } else { "<" };
                     vec![(p, Out::V(q(format!("({a} <= {x} and {x} {op} {b})"))))]
                 })
@@ -2606,7 +2604,7 @@ impl<'a> Ex<'a> {
         let v = |x: Val| vec![(p.clone(), Out::V(x))];
         if let Val::Q(e, ty) = &recv {
             let ty = ty.clone();
-            let a = vs.first().and_then(|x| self.to_q(x, None));
+            let a = vs.first().and_then(|x| self.q_text(x, None));
             let r = match m {
                 "min" => Val::Q(format!("min({e}, {})", a.unwrap()), ty),
                 "max" => Val::Q(format!("max({e}, {})", a.unwrap()), ty),
@@ -2793,7 +2791,7 @@ impl<'a> Ex<'a> {
         }
     }
 
-    fn eq_test(&mut self, p: Path, v: &Val, k: &Val) -> Vec<(Path, Option<Vec<(String, Val)>>)> {
+    fn eq_test(&mut self, p: Path, v: &Val, k: &Val) -> Vec<(Path, Binds)> {
         if let (Val::Str(a), Val::Str(b)) = (v, k) {
             return vec![(p, if a == b { Some(vec![]) } else { None })];
         }
@@ -2821,7 +2819,7 @@ impl<'a> Ex<'a> {
 
     /// Match `v` against `pat`. Returns each resulting path with its bindings, or None if the
     /// pattern does not match on that path.
-    fn pmatch(&mut self, p: Path, pat: &Pat, v: &Val) -> Vec<(Path, Option<Vec<(String, Val)>>)> {
+    fn pmatch(&mut self, p: Path, pat: &Pat, v: &Val) -> Vec<(Path, Binds)> {
         match pat {
             Pat::Wild(_) => vec![(p, Some(vec![]))],
             Pat::Paren(x) => self.pmatch(p, &x.pat, v),
@@ -2936,7 +2934,7 @@ impl<'a> Ex<'a> {
         v: &Val,
         ctor: &str,
         sub: Option<&Pat>,
-    ) -> Vec<(Path, Option<Vec<(String, Val)>>)> {
+    ) -> Vec<(Path, Binds)> {
         let mut out = vec![];
         for (p, pl, matched) in self.ctor_test(p, v, ctor) {
             if !matched {
@@ -3227,7 +3225,7 @@ fn gen_action(
                 // A None in the return value needs the default value of its payload type,
                 // for example the default record of Option<CheckpointResult>.
                 let v = match (&v, &ret_rty) {
-                    (Val::Variant(..), Some(t)) if qa.has("ret") => match ex.to_q_typed(&v, t) {
+                    (Val::Variant(..), Some(t)) if qa.has("ret") => match ex.q_text_typed(&v, t) {
                         Some(e) => Val::Q(e, Some(t.clone())),
                         None => v,
                     },
@@ -3270,7 +3268,7 @@ fn gen_action(
         let qt = m.qty(rt).unwrap_or_else(|| panic!("{aname}: return type"));
         let Out::V(rv) = fo else { unreachable!() };
         let rq = ex
-            .to_q(&rv, None)
+            .q_text(&rv, None)
             .unwrap_or_else(|| panic!("{aname}: return value {rv:?}"));
         ret_vars.push((format!("{aname}_ret"), qt, m.default_q(rt), per_conn));
         let rn = format!("{aname}_ret");
@@ -3492,7 +3490,7 @@ fn main() {
                     .enumerate()
                     .map(|(i, x)| {
                         let v = ex.ev1(&mut p, x);
-                        format!("{i} -> {}", ex.to_q(&v, None).unwrap())
+                        format!("{i} -> {}", ex.q_text(&v, None).unwrap())
                     })
                     .collect();
                 format!("Map({})", items.join(", "))
@@ -3505,7 +3503,7 @@ fn main() {
                     locals: vec![vec![]],
                 };
                 let v = ex.ev1(&mut p, &e);
-                ex.to_q(&v, None).unwrap()
+                ex.q_text(&v, None).unwrap()
             }
             (None, _) => m.default_q(&vi.rust_ty),
         };
