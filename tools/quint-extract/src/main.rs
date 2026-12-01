@@ -116,6 +116,8 @@ struct Model {
     enum_order: Vec<String>,
     fns: HashMap<(String, String), FnDef>,
     trait_defaults: HashMap<(String, String), FnDef>,
+    /// "Enum_Variant.field" -> the `dyn_impl` type of that named variant field.
+    variant_dyn: HashMap<String, String>,
     impls_of: HashMap<String, Vec<String>>,
     /// const name -> (value, declared type)
     consts: HashMap<String, (Expr, String)>,
@@ -153,6 +155,23 @@ fn tyname(t: &Type) -> String {
             name
         }
         _ => "?".into(),
+    }
+}
+
+/// The type inside the transparent wrappers that `tyname` removes.
+fn unwrap_ty(t: &Type) -> &Type {
+    match t {
+        Type::Reference(r) => unwrap_ty(&r.elem),
+        Type::Paren(p) => unwrap_ty(&p.elem),
+        Type::Path(p)
+            if matches!(
+                p.path.segments.last().unwrap().ident.to_string().as_str(),
+                "Arc" | "Box" | "RwLock" | "SpinLock" | "Mutex"
+            ) =>
+        {
+            generic_arg(t).map(unwrap_ty).unwrap_or(t)
+        }
+        _ => t,
     }
 }
 
@@ -247,6 +266,17 @@ impl Model {
                     .variants
                     .iter()
                     .map(|v| {
+                        if let syn::Fields::Named(nf) = &v.fields {
+                            for fd in &nf.named {
+                                if let Some(imp) =
+                                    qattr(&fd.attrs).and_then(|a| a.kv.get("dyn_impl").cloned())
+                                {
+                                    let fname = fd.ident.as_ref().unwrap();
+                                    self.variant_dyn
+                                        .insert(format!("{name}_{}.{fname}", v.ident), imp);
+                                }
+                            }
+                        }
                         let payload = match &v.fields {
                             syn::Fields::Unnamed(u) if u.unnamed.len() == 1 => {
                                 Some(u.unnamed[0].ty.clone())
@@ -365,6 +395,7 @@ impl Model {
 
     /// Quint type of a Rust type, or None if the type is abstracted away.
     fn qty(&self, t: &Type) -> Option<String> {
+        let t = unwrap_ty(t);
         let n = tyname(t);
         if is_int_ty(&n) {
             return Some("int".into());
@@ -394,6 +425,7 @@ impl Model {
     }
 
     fn default_q(&self, t: &Type) -> String {
+        let t = unwrap_ty(t);
         let n = tyname(t);
         if let Some(inner) = self.newtype_inner(&n) {
             return self.default_q(inner);
@@ -1381,6 +1413,10 @@ impl<'a> Ex<'a> {
                             continue;
                         }
                     };
+                    if matches!(l.pat, Pat::Wild(_)) {
+                        out.extend(self.drop_val(p, &v));
+                        continue;
+                    }
                     for (p, m) in self.pmatch(p, &l.pat, &v) {
                         match m {
                             Some(bs) => {
@@ -2168,10 +2204,19 @@ impl<'a> Ex<'a> {
     fn ev_method(&mut self, p: Path, mc: &syn::ExprMethodCall) -> Res {
         let m = mc.method.to_string();
         let mut out = vec![];
-        for (p, o) in self.ev(p, &mc.receiver) {
-            let recv = match o {
-                Out::V(v) => v,
-                o => {
+        // A field receiver stays a place, so that a method such as `take` can write it.
+        let (recv_expr, member) = match &*mc.receiver {
+            Expr::Field(f) => (&*f.base, Some(&f.member)),
+            e => (e, None),
+        };
+        for (p, o) in self.ev(p, recv_expr) {
+            let recv = match (o, member) {
+                (Out::V(v), Some(mem)) => {
+                    let v = self.rv(&p, v);
+                    self.field(v, mem)
+                }
+                (Out::V(v), None) => v,
+                (o, _) => {
                     out.push((p, o));
                     continue;
                 }
@@ -2183,6 +2228,20 @@ impl<'a> Ex<'a> {
 
     fn method_on(&mut self, p: Path, recv: Val, m: &str, mc: &syn::ExprMethodCall) -> Res {
         let args: Vec<&Expr> = mc.args.iter().collect();
+        if let Val::Var(vp) = &recv {
+            if matches!(m, "read" | "write" | "lock") && args.is_empty() && self.plain(&vp.ty) {
+                return vec![(p, Out::V(recv.clone()))];
+            }
+            if m == "take" && args.is_empty() && vp.idx.is_empty() && vp.ty == "Option" {
+                let vp = vp.clone();
+                let ty = self.option_var_ty(&vp);
+                let mut p = p;
+                let cur = self.read_var(&p, &vp);
+                let cur = self.hoist(cur);
+                self.write_var(&mut p, &vp, format!("{{ tag: \"None\", v: {cur}.v }}"));
+                return vec![(p, Out::V(Val::Q(cur, Some(ty))))];
+            }
+        }
         let recv = match recv {
             Val::Var(vp) if self.plain(&vp.ty) => self.rv(&p, Val::Var(vp)),
             v => v,
@@ -2393,6 +2452,52 @@ impl<'a> Ex<'a> {
     }
 
     /// Test whether `v` is built by constructor `ctor`. Returns (path, payload, matched) triples.
+    /// Rust type `Option<T>` of an `Option` var, read from the declaration of its field.
+    fn option_var_ty(&self, vp: &VarPlace) -> String {
+        let (sty, fname) = vp.name.split_once('_').unwrap();
+        let fd = self.m.structs[sty]
+            .fields
+            .iter()
+            .find(|f| f.name == fname)
+            .unwrap_or_else(|| self.fail(format!("no field for var {}", vp.name)));
+        format!("Option<{}>", tyname(generic_arg(unwrap_ty(&fd.ty)).unwrap()))
+    }
+
+    /// Run the `#[quint(drop)]` fn of the value's type when the value is dropped. An
+    /// `Option<T>` value runs it only when it is `Some`.
+    fn drop_val(&mut self, p: Path, v: &Val) -> Res {
+        let Val::Q(e, Some(t)) = v else {
+            return vec![(p, Out::V(Val::Unit))];
+        };
+        let Some(inner) = t.strip_prefix("Option<").and_then(|t| t.strip_suffix('>')) else {
+            return vec![(p, Out::V(Val::Unit))];
+        };
+        let has_drop = self
+            .m
+            .find_fn(inner, "drop")
+            .is_some_and(|f| f.qa.as_ref().is_some_and(|a| a.has("drop")));
+        if !has_drop {
+            return vec![(p, Out::V(Val::Unit))];
+        }
+        let inner = inner.to_string();
+        let (t, f) = self.fork(p, &format!("({e}.tag == \"Some\")"));
+        let mut out = vec![];
+        if let Some(t) = t {
+            let recv = Val::Q(format!("{e}.v"), Some(inner.clone()));
+            for (p, o) in self.call_fn(t, &inner, "drop", Some(recv), &[]) {
+                let o = match o {
+                    Out::V(_) | Out::Ret(_) => Out::V(Val::Unit),
+                    o => o,
+                };
+                out.push((p, o));
+            }
+        }
+        if let Some(f) = f {
+            out.push((f, Out::V(Val::Unit)));
+        }
+        out
+    }
+
     fn ctor_test(&mut self, p: Path, v: &Val, ctor: &str) -> Vec<(Path, Val, bool)> {
         match v {
             Val::Variant(c, pl) => {
@@ -2525,7 +2630,20 @@ impl<'a> Ex<'a> {
             }
             Pat::Struct(ps) => {
                 let ctor = self.pat_ctor(&ps.path);
+                let mut binds = vec![];
+                for fp in &ps.fields {
+                    if let (Member::Named(fname), Pat::Ident(pi)) = (&fp.member, &*fp.pat) {
+                        let fv = match self.m.variant_dyn.get(&format!("{ctor}.{fname}")) {
+                            Some(imp) => Val::Obj(imp.clone()),
+                            None => Val::Opaque,
+                        };
+                        binds.push((pi.ident.to_string(), fv));
+                    }
+                }
                 self.pmatch_ctor(p, v, &ctor, None)
+                    .into_iter()
+                    .map(|(p, m)| (p, m.map(|bs| [bs, binds.clone()].concat())))
+                    .collect()
             }
             Pat::TupleStruct(ts) => {
                 let ctor = self.pat_ctor(&ts.path);

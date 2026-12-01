@@ -2928,6 +2928,7 @@ pub struct WalFile {
     transaction_count: AtomicU64,
 
     /// Manages locks needed for checkpointing
+    #[quint(var)]
     checkpoint_guard: RwLock<Option<CheckpointLocks>>,
     /// Manages locks needed for VACUUM. This is very much similar to `checkpoint_guard`
     /// This lock is to be held by all readers before they can begin. And VACUUM holds it
@@ -3257,11 +3258,14 @@ impl Drop for VacuumLockGuard {
 /// To manage and ensure that no locks are leaked during checkpointing in
 /// the case of errors. It is held by the WalFile while checkpoint is ongoing
 /// then transferred to the CheckpointResult if necessary.
+#[quint(sum)]
 enum CheckpointLocks {
     Writer {
+        #[quint(dyn_impl = "InProcessWalCoordination")]
         coordination: Arc<dyn WalCoordination>,
     },
     Read0 {
+        #[quint(dyn_impl = "InProcessWalCoordination")]
         coordination: Arc<dyn WalCoordination>,
     },
 }
@@ -3307,6 +3311,7 @@ impl CheckpointLocks {
 }
 
 impl Drop for CheckpointLocks {
+    #[quint(drop)]
     fn drop(&mut self) {
         match self {
             CheckpointLocks::Writer { coordination } => {
@@ -4457,6 +4462,7 @@ impl Wal for WalFile {
         }
     }
 
+    #[quint(action)]
     fn abort_checkpoint(&self) {
         let _ = self.checkpoint_guard.write().take();
         self.reset_internal_states();

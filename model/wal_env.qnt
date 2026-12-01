@@ -70,8 +70,34 @@ module wal_env {
 
   action Gen_set_dirty(c: str, d: bool): bool = all {
     WalGen_ok' = WalGen_ok,
+    WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
     WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
     WalFile_dirty' = WalFile_dirty.set(c, d),
+    WalFile_max_frame' = WalFile_max_frame,
+    WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
+    WalFile_min_frame' = WalFile_min_frame,
+    WalFile_transaction_count' = WalFile_transaction_count,
+    WalFile_write_lock_held' = WalFile_write_lock_held,
+    WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
+    WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
+    WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
+    WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
+    WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
+    WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
+    WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
+    InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
+    WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
+    WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
+    WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+    WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
+    WalFile_restart_log_ret' = WalFile_restart_log_ret,
+  }
+
+  action Gen_set_checkpoint_guard(c: str, g: { tag: str, v: CheckpointLocks }): bool = all {
+    WalGen_ok' = WalGen_ok,
+    WalFile_checkpoint_guard' = WalFile_checkpoint_guard.set(c, g),
+    WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
+    WalFile_dirty' = WalFile_dirty,
     WalFile_max_frame' = WalFile_max_frame,
     WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
     WalFile_min_frame' = WalFile_min_frame,
@@ -206,10 +232,13 @@ module wal_env {
   action Ckpt_acquired(c: str): bool = {
     val r = InProcessWalCoordination_acquire_checkpoint_guard_ret
     all {
-      drv.get(c).ph == "ck_acq", WalGen_unchanged, fs' = fs,
+      drv.get(c).ph == "ck_acq", fs' = fs,
+      // CheckpointLocks::new (wal.rs) stores the guard in WalFile.checkpoint_guard.
       if (r.tag == "Ok") all {
+        Gen_set_checkpoint_guard(c, { tag: "Some", v:
+          if (r.v == CoordinationCheckpointGuardKind_Writer) CheckpointLocks_Writer else CheckpointLocks_Read0 }),
         gh' = gh.with("ck_kind", r.v), drv' = drv.set(c, drv.get(c).with("ph", "ck_det")),
-      } else all { gh' = gh.with("ck_owner", ""), drv' = drv.set(c, IDLE) },
+      } else all { WalGen_unchanged, gh' = gh.with("ck_owner", ""), drv' = drv.set(c, IDLE) },
     }
   }
   action Ckpt_determine(c: str): bool = all {
@@ -267,7 +296,9 @@ module wal_env {
   }
   action Ckpt_release(c: str): bool = all {
     drv.get(c).ph == "ck_rel",
-    InProcessWalCoordination_release_checkpoint_guard(gh.ck_kind),
+    // Every exit takes the guard out of WalFile.checkpoint_guard and drops it, and the
+    // Drop of CheckpointLocks releases the locks. abort_checkpoint is that take and drop.
+    WalFile_abort_checkpoint(c),
     fs' = fs, gh' = gh.with("ck_owner", ""), drv' = drv.set(c, IDLE),
   }
 
@@ -284,6 +315,7 @@ module wal_env {
     val ctx = 1.to(lc).map(f => gh.frames.get(wal_wid(s.durable, f)).txn)
     all {
       WalGen_ok' = WalGen_ok,
+      WalFile_checkpoint_guard' = CONNS.mapBy(_ => { tag: "None", v: CheckpointLocks_Writer }),
       WalFile_checkpoint_seq' = CONNS.mapBy(_ => 0),
       WalFile_dirty' = CONNS.mapBy(_ => false),
       WalFile_max_frame' = CONNS.mapBy(_ => 0),
