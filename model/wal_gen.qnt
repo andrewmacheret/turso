@@ -2344,490 +2344,498 @@ module wal_gen {
     val t404 = { op: "sync", file: "wal", arg: 0, st: "pending" }
     val t405 = WalFile_ongoing_checkpoint.get(c).with("state", CheckpointState_Processing)
     val t406 = CheckpointState_is_Processing(WalFile_ongoing_checkpoint.get(c).state)
-    val t407 = CheckpointState_is_DetermineResult(WalFile_ongoing_checkpoint.get(c).state)
-    val t408 = not(t19)
-    val t409 = or { t19, t408 }
-    val t410 = if (t19) false else true
-    val t411 = not((WalSharedMetadata_max_frame == WalFile_ongoing_checkpoint.get(c).max_frame))
-    val t412 = not(t410)
-    val t413 = and { t410, not(t411) }
-    val t414 = or { t412, t413 }
-    val t415 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t17, not(t20) }) implies (false)
-    val t416 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, not(t17) }) implies (false)
-    val t417 = and { t17, t20 }
-    val t418 = and { t17, not(t20) }
-    val t419 = or { t417, t418, t76 }
-    val t420 = mget(WalSharedRuntime_read_locks, 1)
-    val t421 = ((t420 % 2) != 0)
-    val t422 = (((t420 % 4294967296) - (t420 % 2)) != 0)
-    val t423 = and { not(t421), t422 }
-    val t424 = or { t421, t423 }
-    val t425 = (t420 + (if ((t420 % 2) == 0) 1 else 0))
-    val t426 = WalSharedRuntime_read_locks.put(1, t425)
-    val t427 = and { not(t421), not(t422) }
-    val t428 = or { t424, t427 }
-    val t429 = if (t424) WalSharedRuntime_read_locks else t426
-    val t430 = if (t424) false else true
-    val t431 = not(t430)
-    val t432 = mget(t429, 1)
-    val t433 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431) }) implies (((t432 % 2) != 0))
-    val t434 = ((t432 % 4294967296) + 18446744069414584320)
-    val t435 = t429.put(1, t434)
-    val t436 = mget(t435, 2)
-    val t437 = ((t436 % 2) != 0)
-    val t438 = (((t436 % 4294967296) - (t436 % 2)) != 0)
-    val t439 = and { not(t437), t438 }
-    val t440 = or { t437, t439 }
-    val t441 = (t436 + (if ((t436 % 2) == 0) 1 else 0))
-    val t442 = t435.put(2, t441)
-    val t443 = and { not(t437), not(t438) }
-    val t444 = or { t440, t443 }
-    val t445 = if (t440) t435 else t442
-    val t446 = if (t440) false else true
-    val t447 = not(t446)
-    val t448 = mget(t445, 1)
-    val t449 = ((t448 % 2) != 0)
-    val t450 = (t448 - (t448 % 2))
-    val t451 = t445.put(1, t450)
-    val t452 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, t447, t449 }) implies (not((((t448 % 4294967296) - (t448 % 2)) != 0)))
-    val t453 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, t447, not(t449) }) implies ((((t448 % 4294967296) - (t448 % 2)) != 0))
-    val t454 = t448 - 2
-    val t455 = t445.put(1, t454)
-    val t456 = not(t449)
-    val t457 = or { t449, t456 }
-    val t458 = if (t449) t451 else t455
-    val t459 = mget(t445, 2)
-    val t460 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447) }) implies (((t459 % 2) != 0))
-    val t461 = ((t459 % 4294967296) + 18446744069414584320)
-    val t462 = t445.put(2, t461)
-    val t463 = mget(t462, 3)
-    val t464 = ((t463 % 2) != 0)
-    val t465 = (((t463 % 4294967296) - (t463 % 2)) != 0)
-    val t466 = and { not(t464), t465 }
-    val t467 = or { t464, t466 }
-    val t468 = (t463 + (if ((t463 % 2) == 0) 1 else 0))
-    val t469 = t462.put(3, t468)
-    val t470 = and { not(t464), not(t465) }
-    val t471 = or { t467, t470 }
-    val t472 = if (t467) t462 else t469
-    val t473 = if (t467) false else true
-    val t474 = not(t473)
-    val t475 = mget(t472, 1)
-    val t476 = ((t475 % 2) != 0)
-    val t477 = (t475 - (t475 % 2))
-    val t478 = t472.put(1, t477)
-    val t479 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, t474, t476 }) implies (not((((t475 % 4294967296) - (t475 % 2)) != 0)))
-    val t480 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, t474, not(t476) }) implies ((((t475 % 4294967296) - (t475 % 2)) != 0))
-    val t481 = t475 - 2
-    val t482 = t472.put(1, t481)
-    val t483 = not(t476)
-    val t484 = or { t476, t483 }
-    val t485 = if (t476) t478 else t482
-    val t486 = mget(t485, 2)
-    val t487 = ((t486 % 2) != 0)
-    val t488 = (t486 - (t486 % 2))
-    val t489 = t485.put(2, t488)
-    val t490 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, t474, t484, t487 }) implies (not((((t486 % 4294967296) - (t486 % 2)) != 0)))
-    val t491 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, t474, t484, not(t487) }) implies ((((t486 % 4294967296) - (t486 % 2)) != 0))
-    val t492 = t486 - 2
-    val t493 = t485.put(2, t492)
-    val t494 = not(t487)
-    val t495 = or { t487, t494 }
-    val t496 = if (t487) t489 else t493
-    val t497 = mget(t472, 3)
-    val t498 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474) }) implies (((t497 % 2) != 0))
-    val t499 = ((t497 % 4294967296) + 18446744069414584320)
-    val t500 = t472.put(3, t499)
-    val t501 = mget(t500, 4)
-    val t502 = ((t501 % 2) != 0)
-    val t503 = (((t501 % 4294967296) - (t501 % 2)) != 0)
-    val t504 = and { not(t502), t503 }
-    val t505 = or { t502, t504 }
-    val t506 = (t501 + (if ((t501 % 2) == 0) 1 else 0))
-    val t507 = t500.put(4, t506)
-    val t508 = and { not(t502), not(t503) }
-    val t509 = or { t505, t508 }
-    val t510 = if (t505) t500 else t507
-    val t511 = if (t505) false else true
-    val t512 = not(t511)
-    val t513 = mget(t510, 1)
-    val t514 = ((t513 % 2) != 0)
-    val t515 = (t513 - (t513 % 2))
-    val t516 = t510.put(1, t515)
-    val t517 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, t512, t514 }) implies (not((((t513 % 4294967296) - (t513 % 2)) != 0)))
-    val t518 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, t512, not(t514) }) implies ((((t513 % 4294967296) - (t513 % 2)) != 0))
-    val t519 = t513 - 2
-    val t520 = t510.put(1, t519)
-    val t521 = not(t514)
-    val t522 = or { t514, t521 }
-    val t523 = if (t514) t516 else t520
-    val t524 = mget(t523, 2)
-    val t525 = ((t524 % 2) != 0)
-    val t526 = (t524 - (t524 % 2))
-    val t527 = t523.put(2, t526)
-    val t528 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, t512, t522, t525 }) implies (not((((t524 % 4294967296) - (t524 % 2)) != 0)))
-    val t529 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, t512, t522, not(t525) }) implies ((((t524 % 4294967296) - (t524 % 2)) != 0))
-    val t530 = t524 - 2
-    val t531 = t523.put(2, t530)
-    val t532 = not(t525)
-    val t533 = or { t525, t532 }
-    val t534 = if (t525) t527 else t531
-    val t535 = mget(t534, 3)
-    val t536 = ((t535 % 2) != 0)
-    val t537 = (t535 - (t535 % 2))
-    val t538 = t534.put(3, t537)
-    val t539 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, t512, t522, t533, t536 }) implies (not((((t535 % 4294967296) - (t535 % 2)) != 0)))
-    val t540 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, t512, t522, t533, not(t536) }) implies ((((t535 % 4294967296) - (t535 % 2)) != 0))
-    val t541 = t535 - 2
-    val t542 = t534.put(3, t541)
-    val t543 = not(t536)
-    val t544 = or { t536, t543 }
-    val t545 = if (t536) t538 else t542
-    val t546 = mget(t510, 4)
-    val t547 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, not(t512) }) implies (((t546 % 2) != 0))
-    val t548 = ((t546 % 4294967296) + 18446744069414584320)
-    val t549 = t510.put(4, t548)
-    val t550 = and { not(t431), t444, t447, t457 }
-    val t551 = and { not(t431), t444, not(t447), t471, t474, t484, t495 }
-    val t552 = and { not(t431), t444, not(t447), t471, not(t474), t509, t512, t522, t533, t544 }
-    val t553 = or { t431, t550, t551, t552 }
-    val t554 = if (t431) t429 else if (t550) t458 else if (t551) t496 else t545
-    val t555 = (WalHeader_checkpoint_seq + 1)
-    val t556 = mget(t549, 0)
-    val t557 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, not(t512) }) implies (((t556 % 2) != 0))
-    val t558 = (t556 % 4294967296)
-    val t559 = t549.put(0, t558)
-    val t560 = mget(t559, 1)
-    val t561 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, not(t512) }) implies (((t560 % 2) != 0))
-    val t562 = (t560 % 4294967296)
-    val t563 = t559.put(1, t562)
-    val t564 = mget(t563, 2)
-    val t565 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, not(t512) }) implies (((t564 % 2) != 0))
-    val t566 = ((t564 % 4294967296) + 18446744069414584320)
-    val t567 = t563.put(2, t566)
-    val t568 = mget(t567, 3)
-    val t569 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, not(t512) }) implies (((t568 % 2) != 0))
-    val t570 = ((t568 % 4294967296) + 18446744069414584320)
-    val t571 = t567.put(3, t570)
-    val t572 = mget(t571, 4)
-    val t573 = (and { t0, not(t1), not(t402), not(t406), t407, t409, t414, t11, t12, t419, t428, not(t431), t444, not(t447), t471, not(t474), t509, not(t512) }) implies (((t572 % 2) != 0))
+    val t407 = (io.get(c).op == "backfill" and io.get(c).st == "ok")
+    val t408 = (and { t0, not(t1), not(t402), t406, not(t407) }) implies ((IO_NONE.st == "none"))
+    val t409 = { op: "backfill", file: "db", arg: 0, st: "pending" }
+    val t410 = WalFile_ongoing_checkpoint.get(c).with("state", CheckpointState_DetermineResult)
+    val t411 = not(t407)
+    val t412 = or { t407, t411 }
+    val t413 = if (t407) t410 else WalFile_ongoing_checkpoint.get(c)
+    val t414 = if (t407) IO_NONE else t409
+    val t415 = CheckpointState_is_DetermineResult(WalFile_ongoing_checkpoint.get(c).state)
+    val t416 = not(t19)
+    val t417 = or { t19, t416 }
+    val t418 = if (t19) false else true
+    val t419 = not((WalSharedMetadata_max_frame == WalFile_ongoing_checkpoint.get(c).max_frame))
+    val t420 = not(t418)
+    val t421 = and { t418, not(t419) }
+    val t422 = or { t420, t421 }
+    val t423 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t17, not(t20) }) implies (false)
+    val t424 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, not(t17) }) implies (false)
+    val t425 = and { t17, t20 }
+    val t426 = and { t17, not(t20) }
+    val t427 = or { t425, t426, t76 }
+    val t428 = mget(WalSharedRuntime_read_locks, 1)
+    val t429 = ((t428 % 2) != 0)
+    val t430 = (((t428 % 4294967296) - (t428 % 2)) != 0)
+    val t431 = and { not(t429), t430 }
+    val t432 = or { t429, t431 }
+    val t433 = (t428 + (if ((t428 % 2) == 0) 1 else 0))
+    val t434 = WalSharedRuntime_read_locks.put(1, t433)
+    val t435 = and { not(t429), not(t430) }
+    val t436 = or { t432, t435 }
+    val t437 = if (t432) WalSharedRuntime_read_locks else t434
+    val t438 = if (t432) false else true
+    val t439 = not(t438)
+    val t440 = mget(t437, 1)
+    val t441 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439) }) implies (((t440 % 2) != 0))
+    val t442 = ((t440 % 4294967296) + 18446744069414584320)
+    val t443 = t437.put(1, t442)
+    val t444 = mget(t443, 2)
+    val t445 = ((t444 % 2) != 0)
+    val t446 = (((t444 % 4294967296) - (t444 % 2)) != 0)
+    val t447 = and { not(t445), t446 }
+    val t448 = or { t445, t447 }
+    val t449 = (t444 + (if ((t444 % 2) == 0) 1 else 0))
+    val t450 = t443.put(2, t449)
+    val t451 = and { not(t445), not(t446) }
+    val t452 = or { t448, t451 }
+    val t453 = if (t448) t443 else t450
+    val t454 = if (t448) false else true
+    val t455 = not(t454)
+    val t456 = mget(t453, 1)
+    val t457 = ((t456 % 2) != 0)
+    val t458 = (t456 - (t456 % 2))
+    val t459 = t453.put(1, t458)
+    val t460 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, t455, t457 }) implies (not((((t456 % 4294967296) - (t456 % 2)) != 0)))
+    val t461 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, t455, not(t457) }) implies ((((t456 % 4294967296) - (t456 % 2)) != 0))
+    val t462 = t456 - 2
+    val t463 = t453.put(1, t462)
+    val t464 = not(t457)
+    val t465 = or { t457, t464 }
+    val t466 = if (t457) t459 else t463
+    val t467 = mget(t453, 2)
+    val t468 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455) }) implies (((t467 % 2) != 0))
+    val t469 = ((t467 % 4294967296) + 18446744069414584320)
+    val t470 = t453.put(2, t469)
+    val t471 = mget(t470, 3)
+    val t472 = ((t471 % 2) != 0)
+    val t473 = (((t471 % 4294967296) - (t471 % 2)) != 0)
+    val t474 = and { not(t472), t473 }
+    val t475 = or { t472, t474 }
+    val t476 = (t471 + (if ((t471 % 2) == 0) 1 else 0))
+    val t477 = t470.put(3, t476)
+    val t478 = and { not(t472), not(t473) }
+    val t479 = or { t475, t478 }
+    val t480 = if (t475) t470 else t477
+    val t481 = if (t475) false else true
+    val t482 = not(t481)
+    val t483 = mget(t480, 1)
+    val t484 = ((t483 % 2) != 0)
+    val t485 = (t483 - (t483 % 2))
+    val t486 = t480.put(1, t485)
+    val t487 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, t482, t484 }) implies (not((((t483 % 4294967296) - (t483 % 2)) != 0)))
+    val t488 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, t482, not(t484) }) implies ((((t483 % 4294967296) - (t483 % 2)) != 0))
+    val t489 = t483 - 2
+    val t490 = t480.put(1, t489)
+    val t491 = not(t484)
+    val t492 = or { t484, t491 }
+    val t493 = if (t484) t486 else t490
+    val t494 = mget(t493, 2)
+    val t495 = ((t494 % 2) != 0)
+    val t496 = (t494 - (t494 % 2))
+    val t497 = t493.put(2, t496)
+    val t498 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, t482, t492, t495 }) implies (not((((t494 % 4294967296) - (t494 % 2)) != 0)))
+    val t499 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, t482, t492, not(t495) }) implies ((((t494 % 4294967296) - (t494 % 2)) != 0))
+    val t500 = t494 - 2
+    val t501 = t493.put(2, t500)
+    val t502 = not(t495)
+    val t503 = or { t495, t502 }
+    val t504 = if (t495) t497 else t501
+    val t505 = mget(t480, 3)
+    val t506 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482) }) implies (((t505 % 2) != 0))
+    val t507 = ((t505 % 4294967296) + 18446744069414584320)
+    val t508 = t480.put(3, t507)
+    val t509 = mget(t508, 4)
+    val t510 = ((t509 % 2) != 0)
+    val t511 = (((t509 % 4294967296) - (t509 % 2)) != 0)
+    val t512 = and { not(t510), t511 }
+    val t513 = or { t510, t512 }
+    val t514 = (t509 + (if ((t509 % 2) == 0) 1 else 0))
+    val t515 = t508.put(4, t514)
+    val t516 = and { not(t510), not(t511) }
+    val t517 = or { t513, t516 }
+    val t518 = if (t513) t508 else t515
+    val t519 = if (t513) false else true
+    val t520 = not(t519)
+    val t521 = mget(t518, 1)
+    val t522 = ((t521 % 2) != 0)
+    val t523 = (t521 - (t521 % 2))
+    val t524 = t518.put(1, t523)
+    val t525 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, t520, t522 }) implies (not((((t521 % 4294967296) - (t521 % 2)) != 0)))
+    val t526 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, t520, not(t522) }) implies ((((t521 % 4294967296) - (t521 % 2)) != 0))
+    val t527 = t521 - 2
+    val t528 = t518.put(1, t527)
+    val t529 = not(t522)
+    val t530 = or { t522, t529 }
+    val t531 = if (t522) t524 else t528
+    val t532 = mget(t531, 2)
+    val t533 = ((t532 % 2) != 0)
+    val t534 = (t532 - (t532 % 2))
+    val t535 = t531.put(2, t534)
+    val t536 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, t520, t530, t533 }) implies (not((((t532 % 4294967296) - (t532 % 2)) != 0)))
+    val t537 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, t520, t530, not(t533) }) implies ((((t532 % 4294967296) - (t532 % 2)) != 0))
+    val t538 = t532 - 2
+    val t539 = t531.put(2, t538)
+    val t540 = not(t533)
+    val t541 = or { t533, t540 }
+    val t542 = if (t533) t535 else t539
+    val t543 = mget(t542, 3)
+    val t544 = ((t543 % 2) != 0)
+    val t545 = (t543 - (t543 % 2))
+    val t546 = t542.put(3, t545)
+    val t547 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, t520, t530, t541, t544 }) implies (not((((t543 % 4294967296) - (t543 % 2)) != 0)))
+    val t548 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, t520, t530, t541, not(t544) }) implies ((((t543 % 4294967296) - (t543 % 2)) != 0))
+    val t549 = t543 - 2
+    val t550 = t542.put(3, t549)
+    val t551 = not(t544)
+    val t552 = or { t544, t551 }
+    val t553 = if (t544) t546 else t550
+    val t554 = mget(t518, 4)
+    val t555 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, not(t520) }) implies (((t554 % 2) != 0))
+    val t556 = ((t554 % 4294967296) + 18446744069414584320)
+    val t557 = t518.put(4, t556)
+    val t558 = and { not(t439), t452, t455, t465 }
+    val t559 = and { not(t439), t452, not(t455), t479, t482, t492, t503 }
+    val t560 = and { not(t439), t452, not(t455), t479, not(t482), t517, t520, t530, t541, t552 }
+    val t561 = or { t439, t558, t559, t560 }
+    val t562 = if (t439) t437 else if (t558) t466 else if (t559) t504 else t553
+    val t563 = (WalHeader_checkpoint_seq + 1)
+    val t564 = mget(t557, 0)
+    val t565 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, not(t520) }) implies (((t564 % 2) != 0))
+    val t566 = (t564 % 4294967296)
+    val t567 = t557.put(0, t566)
+    val t568 = mget(t567, 1)
+    val t569 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, not(t520) }) implies (((t568 % 2) != 0))
+    val t570 = (t568 % 4294967296)
+    val t571 = t567.put(1, t570)
+    val t572 = mget(t571, 2)
+    val t573 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, not(t520) }) implies (((t572 % 2) != 0))
     val t574 = ((t572 % 4294967296) + 18446744069414584320)
-    val t575 = t571.put(4, t574)
-    val t576 = and { not(t431), t444, not(t447), t471, not(t474), t509, not(t512) }
-    val t577 = or { t553, t576 }
-    val t578 = if (t553) WalHeader_checkpoint_seq else t555
-    val t579 = if (t553) WalSharedMetadata_max_frame else 0
-    val t580 = if (t553) WalSharedMetadata_nbackfills else 0
-    val t581 = if (t553) t554 else t575
-    val t582 = if (t553) { tag: "LimboError_Busy", v: { max_frame: 0, nbackfills: 0, checkpoint_seq: 0, transaction_count: 0 } } else { tag: "Ok", v: { max_frame: 0, nbackfills: 0, checkpoint_seq: t555, transaction_count: WalSharedMetadata_transaction_count } }
-    val t583 = (t582.tag == "Ok")
-    val t584 = not(t583)
-    val t585 = or { t583, t584 }
-    val t586 = if (t583) t582.v.checkpoint_seq else WalFile_checkpoint_seq.get(c)
-    val t587 = if (t583) t582.v.max_frame else WalFile_max_frame.get(c)
-    val t588 = if (t583) 0 else WalFile_min_frame.get(c)
-    val t589 = if (t583) { tag: "Ok", v: 0 } else { tag: t582.tag, v: 0 }
-    val t590 = (t589.tag == "Ok")
-    val t591 = and { t12, t419, t428, t577, t585, t590 }
-    val t592 = or { t591, t13 }
-    val t593 = if (t591) t586 else WalFile_checkpoint_seq.get(c)
-    val t594 = if (t591) t587 else WalFile_max_frame.get(c)
-    val t595 = if (t591) t588 else WalFile_min_frame.get(c)
-    val t596 = if (t591) t578 else WalHeader_checkpoint_seq
-    val t597 = if (t591) t579 else WalSharedMetadata_max_frame
-    val t598 = if (t591) t580 else WalSharedMetadata_nbackfills
-    val t599 = if (t591) t581 else WalSharedRuntime_read_locks
-    val t600 = and { t414, t11, t12, t419, t428, t577, t585, not(t590) }
-    val t601 = and { t410, t411 }
-    val t602 = or { t600, t601 }
-    val t603 = if (t600) t586 else WalFile_checkpoint_seq.get(c)
-    val t604 = if (t600) t587 else WalFile_max_frame.get(c)
-    val t605 = if (t600) t588 else WalFile_min_frame.get(c)
-    val t606 = if (t600) t578 else WalHeader_checkpoint_seq
-    val t607 = if (t600) t579 else WalSharedMetadata_max_frame
-    val t608 = if (t600) t580 else WalSharedMetadata_nbackfills
-    val t609 = if (t600) t581 else WalSharedRuntime_read_locks
-    val t610 = if (t600) { tag: t589.tag, v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } } else { tag: "LimboError_Busy", v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } }
-    val t611 = CheckpointState_Finalize({ tag: "Some", v: { wal_max_frame: WalSharedMetadata_max_frame, wal_total_backfilled: WalFile_ongoing_checkpoint.get(c).max_frame, wal_checkpoint_backfilled: satsub(WalFile_ongoing_checkpoint.get(c).max_frame, (WalFile_ongoing_checkpoint.get(c).min_frame - 1)), maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } })
-    val t612 = WalFile_ongoing_checkpoint.get(c).with("state", t611)
-    val t613 = and { t414, t11, t592 }
-    val t614 = or { t613, t602 }
-    val t615 = if (t613) t593 else t603
-    val t616 = if (t613) t594 else t604
-    val t617 = if (t613) t595 else t605
-    val t618 = if (t613) t612 else WalFile_ongoing_checkpoint.get(c)
-    val t619 = if (t613) t596 else t606
-    val t620 = if (t613) t597 else t607
-    val t621 = if (t613) t598 else t608
-    val t622 = if (t613) t599 else t609
-    val t623 = if (t613) { tag: "Ok", v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } } else t610
-    val t624 = CheckpointState_is_Finalize(WalFile_ongoing_checkpoint.get(c).state)
-    val t625 = (t420 - (t420 % 2))
-    val t626 = WalSharedRuntime_read_locks.put(1, t625)
-    val t627 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, t421 }) implies (not((((t420 % 4294967296) - (t420 % 2)) != 0)))
-    val t628 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, not(t421) }) implies ((((t420 % 4294967296) - (t420 % 2)) != 0))
-    val t629 = t420 - 2
-    val t630 = WalSharedRuntime_read_locks.put(1, t629)
-    val t631 = not(t421)
-    val t632 = or { t421, t631 }
-    val t633 = if (t421) t626 else t630
-    val t634 = mget(t633, 2)
-    val t635 = ((t634 % 2) != 0)
-    val t636 = (t634 - (t634 % 2))
-    val t637 = t633.put(2, t636)
-    val t638 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, t632, t635 }) implies (not((((t634 % 4294967296) - (t634 % 2)) != 0)))
-    val t639 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, t632, not(t635) }) implies ((((t634 % 4294967296) - (t634 % 2)) != 0))
-    val t640 = t634 - 2
-    val t641 = t633.put(2, t640)
-    val t642 = not(t635)
-    val t643 = or { t635, t642 }
-    val t644 = if (t635) t637 else t641
-    val t645 = mget(t644, 3)
-    val t646 = ((t645 % 2) != 0)
-    val t647 = (t645 - (t645 % 2))
-    val t648 = t644.put(3, t647)
-    val t649 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, t632, t643, t646 }) implies (not((((t645 % 4294967296) - (t645 % 2)) != 0)))
-    val t650 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, t632, t643, not(t646) }) implies ((((t645 % 4294967296) - (t645 % 2)) != 0))
-    val t651 = t645 - 2
-    val t652 = t644.put(3, t651)
-    val t653 = not(t646)
-    val t654 = or { t646, t653 }
-    val t655 = if (t646) t648 else t652
-    val t656 = mget(t655, 4)
-    val t657 = ((t656 % 2) != 0)
-    val t658 = (t656 - (t656 % 2))
-    val t659 = t655.put(4, t658)
-    val t660 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, t632, t643, t654, t657 }) implies (not((((t656 % 4294967296) - (t656 % 2)) != 0)))
-    val t661 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t12, t632, t643, t654, not(t657) }) implies ((((t656 % 4294967296) - (t656 % 2)) != 0))
-    val t662 = t656 - 2
-    val t663 = t655.put(4, t662)
-    val t664 = not(t657)
-    val t665 = or { t657, t664 }
-    val t666 = if (t657) t659 else t663
-    val t667 = and { t12, t632, t643, t654, t665 }
-    val t668 = or { t667, t13 }
-    val t669 = if (t667) t666 else WalSharedRuntime_read_locks
-    val t670 = WalFile_ongoing_checkpoint.get(c).with("state", CheckpointState_Start)
-    val t671 = (CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).tag == "Some")
-    val t672 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, not(t671) }) implies (false)
-    val t673 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, not(t624) }) implies (false)
-    val t674 = (CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.wal_max_frame == CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.wal_total_backfilled)
-    val t675 = (CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.wal_checkpoint_backfilled > 0)
-    val t676 = CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.with("maybe_guard", WalFile_checkpoint_guard.get(c))
-    val t677 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, t20, t40 }) implies (not((((WalSharedRuntime_write_lock % 4294967296) - (WalSharedRuntime_write_lock % 2)) != 0)))
-    val t678 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, t20, not(t40) }) implies ((((WalSharedRuntime_write_lock % 4294967296) - (WalSharedRuntime_write_lock % 2)) != 0))
-    val t679 = mget(t669, 0)
-    val t680 = ((t679 % 2) != 0)
-    val t681 = (t679 - (t679 % 2))
-    val t682 = t669.put(0, t681)
-    val t683 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, t20, t46, t680 }) implies (not((((t679 % 4294967296) - (t679 % 2)) != 0)))
-    val t684 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, t20, t46, not(t680) }) implies ((((t679 % 4294967296) - (t679 % 2)) != 0))
-    val t685 = t679 - 2
-    val t686 = t669.put(0, t685)
-    val t687 = not(t680)
-    val t688 = or { t680, t687 }
-    val t689 = if (t680) t682 else t686
-    val t690 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, t20, t46, t688, t59 }) implies (not((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0)))
-    val t691 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, t20, t46, t688, not(t59) }) implies ((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0))
-    val t692 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, not(t20), t18, t680 }) implies (not((((t679 % 4294967296) - (t679 % 2)) != 0)))
-    val t693 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, not(t20), t18, not(t680) }) implies ((((t679 % 4294967296) - (t679 % 2)) != 0))
-    val t694 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, not(t20), t18, t688, t59 }) implies (not((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0)))
-    val t695 = (and { t0, not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, not(t674), not(t675), t17, not(t20), t18, t688, not(t59) }) implies ((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0))
-    val t696 = and { t20, t46, t688, t65 }
-    val t697 = and { not(t20), t18, t688, t65 }
-    val t698 = or { t696, t697 }
-    val t699 = if (t696) t47 else WalSharedRuntime_write_lock
-    val t700 = and { t17, t698 }
-    val t701 = or { t700, t76 }
-    val t702 = if (t700) t66 else WalSharedRuntime_checkpoint_lock
-    val t703 = if (t700) t689 else t669
-    val t704 = if (t700) t699 else WalSharedRuntime_write_lock
-    val t705 = and { not(t674), t675 }
-    val t706 = and { not(t674), not(t675), t701 }
-    val t707 = or { t674, t705, t706 }
-    val t708 = if (t674) WalSharedRuntime_checkpoint_lock else if (t705) WalSharedRuntime_checkpoint_lock else t702
-    val t709 = if (t674) t669 else if (t705) t669 else t703
-    val t710 = if (t674) WalSharedRuntime_write_lock else if (t705) WalSharedRuntime_write_lock else t704
-    val t711 = if (t674) t676 else if (t705) t676 else CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v
-    val t712 = t670.with("state", CheckpointState_Start)
-    val t713 = and { t1, t5, t395 }
-    val t714 = and { not(t1), t402 }
-    val t715 = and { not(t1), not(t402), not(t406), t407, t409, t614 }
-    val t716 = and { not(t1), not(t402), not(t406), not(t407), t624, t11, t668, t624, t671, t707 }
-    val t717 = or { t713, t714, t715, t716 }
-    val t718 = if (t713) t396 else if (t714) WalFile_checkpoint_guard.get(c) else if (t715) WalFile_checkpoint_guard.get(c) else t39
-    val t719 = if (t713) WalFile_checkpoint_seq.get(c) else if (t714) WalFile_checkpoint_seq.get(c) else if (t715) t615 else WalFile_checkpoint_seq.get(c)
-    val t720 = if (t713) WalFile_max_frame.get(c) else if (t714) WalFile_max_frame.get(c) else if (t715) t616 else WalFile_max_frame.get(c)
-    val t721 = if (t713) WalFile_min_frame.get(c) else if (t714) WalFile_min_frame.get(c) else if (t715) t617 else WalFile_min_frame.get(c)
-    val t722 = if (t713) t397 else if (t714) t405 else if (t715) t618 else t712
-    val t723 = if (t713) WalHeader_checkpoint_seq else if (t714) WalHeader_checkpoint_seq else if (t715) t619 else WalHeader_checkpoint_seq
-    val t724 = if (t713) WalSharedMetadata_max_frame else if (t714) WalSharedMetadata_max_frame else if (t715) t620 else WalSharedMetadata_max_frame
-    val t725 = if (t713) WalSharedMetadata_nbackfills else if (t714) WalSharedMetadata_nbackfills else if (t715) t621 else WalSharedMetadata_nbackfills
-    val t726 = if (t713) t398 else if (t714) WalSharedRuntime_checkpoint_lock else if (t715) WalSharedRuntime_checkpoint_lock else t708
-    val t727 = if (t713) t399 else if (t714) WalSharedRuntime_read_locks else if (t715) t622 else t709
-    val t728 = if (t713) t400 else if (t714) WalSharedRuntime_write_lock else if (t715) WalSharedRuntime_write_lock else t710
-    val t729 = if (t713) IO_NONE else if (t714) t404 else if (t715) IO_NONE else IO_NONE
-    val t730 = if (t713) t401 else if (t714) { tag: "Ok", v: { tag: "None", v: t711 } } else if (t715) t623 else { tag: "Ok", v: { tag: "Some", v: t711 } }
-    val t731 = (t730.tag != "Ok")
-    val t732 = { tag: "None", v: t718.v }
-    val t733 = (t718.tag == "Some")
-    val t734 = CheckpointLocks_is_Writer(t718.v)
-    val t735 = ((t728 % 2) != 0)
-    val t736 = (t728 - (t728 % 2))
-    val t737 = (and { t0, t717, t731, t733, t734, t735 }) implies (not((((t728 % 4294967296) - (t728 % 2)) != 0)))
-    val t738 = (and { t0, t717, t731, t733, t734, not(t735) }) implies ((((t728 % 4294967296) - (t728 % 2)) != 0))
-    val t739 = t728 - 2
-    val t740 = not(t735)
-    val t741 = or { t735, t740 }
-    val t742 = if (t735) t736 else t739
-    val t743 = mget(t727, 0)
-    val t744 = ((t743 % 2) != 0)
-    val t745 = (t743 - (t743 % 2))
-    val t746 = t727.put(0, t745)
-    val t747 = (and { t0, t717, t731, t733, t734, t741, t744 }) implies (not((((t743 % 4294967296) - (t743 % 2)) != 0)))
-    val t748 = (and { t0, t717, t731, t733, t734, t741, not(t744) }) implies ((((t743 % 4294967296) - (t743 % 2)) != 0))
-    val t749 = t743 - 2
-    val t750 = t727.put(0, t749)
-    val t751 = not(t744)
-    val t752 = or { t744, t751 }
-    val t753 = if (t744) t746 else t750
-    val t754 = ((t726 % 2) != 0)
-    val t755 = (t726 - (t726 % 2))
-    val t756 = (and { t0, t717, t731, t733, t734, t741, t752, t754 }) implies (not((((t726 % 4294967296) - (t726 % 2)) != 0)))
-    val t757 = (and { t0, t717, t731, t733, t734, t741, t752, not(t754) }) implies ((((t726 % 4294967296) - (t726 % 2)) != 0))
-    val t758 = t726 - 2
-    val t759 = not(t754)
-    val t760 = or { t754, t759 }
-    val t761 = if (t754) t755 else t758
-    val t762 = CheckpointLocks_is_Read0(t718.v)
-    val t763 = (and { t0, t717, t731, t733, not(t734), t762, t744 }) implies (not((((t743 % 4294967296) - (t743 % 2)) != 0)))
-    val t764 = (and { t0, t717, t731, t733, not(t734), t762, not(t744) }) implies ((((t743 % 4294967296) - (t743 % 2)) != 0))
-    val t765 = (and { t0, t717, t731, t733, not(t734), t762, t752, t754 }) implies (not((((t726 % 4294967296) - (t726 % 2)) != 0)))
-    val t766 = (and { t0, t717, t731, t733, not(t734), t762, t752, not(t754) }) implies ((((t726 % 4294967296) - (t726 % 2)) != 0))
-    val t767 = and { t734, t741, t752, t760 }
-    val t768 = and { not(t734), t762, t752, t760 }
-    val t769 = or { t767, t768 }
-    val t770 = if (t767) t742 else t728
-    val t771 = and { t733, t769 }
-    val t772 = not(t733)
-    val t773 = or { t771, t772 }
-    val t774 = if (t771) t761 else t726
-    val t775 = if (t771) t753 else t727
-    val t776 = if (t771) t770 else t728
-    val t777 = t722.with("state", CheckpointState_Start)
-    val t778 = and { t731, t773 }
-    val t779 = not(t731)
-    val t780 = or { t778, t779 }
-    val t781 = if (t778) t732 else t718
-    val t782 = if (t778) t777 else t722
-    val t783 = if (t778) t774 else t726
-    val t784 = if (t778) t775 else t727
-    val t785 = if (t778) t776 else t728
-    val t786 = (t730.tag == "Ok")
-    val t787 = (t730.v.tag == "Some")
-    val t788 = and { t786, not(t787) }
-    val t789 = not(t786)
-    val t790 = or { t788, t789 }
-    val t791 = if (t788) { tag: "Ok", v: { tag: "None", v: 0 } } else { tag: t730.tag, v: { tag: "None", v: 0 } }
-    val t792 = (t730.v.v.wal_max_frame == t730.v.v.wal_total_backfilled)
-    val t793 = Pager_checkpoint_state.get(c).with("phase", CheckpointPhase_TruncateDbFile)
-    val t794 = (t730.v.v.wal_checkpoint_backfilled == 0)
-    val t795 = ("SyncMode_Full" == "SyncMode_Off")
-    val t796 = Pager_checkpoint_state.get(c).with("phase", CheckpointPhase_Finalize)
-    val t797 = Pager_checkpoint_state.get(c).with("phase", CheckpointPhase_SyncDbFile)
-    val t798 = and { not(t794), t795 }
-    val t799 = and { not(t794), not(t795) }
-    val t800 = or { t794, t798, t799 }
-    val t801 = if (t794) t796 else if (t798) t796 else t797
-    val t802 = and { t7, t792 }
-    val t803 = and { t7, not(t792), t800 }
-    val t804 = and { not(t7), t800 }
-    val t805 = or { t802, t803, t804 }
-    val t806 = if (t802) t793 else if (t803) t801 else t801
-    val t807 = (t806.result.tag == "Some")
-    val t808 = (t806.result.v.maybe_guard.tag == "Some")
-    val t809 = CheckpointLocks_is_Writer(t806.result.v.maybe_guard.v)
-    val t810 = ((t785 % 2) != 0)
-    val t811 = (t785 - (t785 % 2))
-    val t812 = (and { t0, t717, t780, t786, t787, t805, t807, t808, t809, t810 }) implies (not((((t785 % 4294967296) - (t785 % 2)) != 0)))
-    val t813 = (and { t0, t717, t780, t786, t787, t805, t807, t808, t809, not(t810) }) implies ((((t785 % 4294967296) - (t785 % 2)) != 0))
-    val t814 = t785 - 2
-    val t815 = not(t810)
-    val t816 = or { t810, t815 }
-    val t817 = if (t810) t811 else t814
-    val t818 = mget(t784, 0)
-    val t819 = ((t818 % 2) != 0)
-    val t820 = (t818 - (t818 % 2))
-    val t821 = t784.put(0, t820)
-    val t822 = (and { t0, t717, t780, t786, t787, t805, t807, t808, t809, t816, t819 }) implies (not((((t818 % 4294967296) - (t818 % 2)) != 0)))
-    val t823 = (and { t0, t717, t780, t786, t787, t805, t807, t808, t809, t816, not(t819) }) implies ((((t818 % 4294967296) - (t818 % 2)) != 0))
-    val t824 = t818 - 2
-    val t825 = t784.put(0, t824)
-    val t826 = not(t819)
-    val t827 = or { t819, t826 }
-    val t828 = if (t819) t821 else t825
-    val t829 = ((t783 % 2) != 0)
-    val t830 = (t783 - (t783 % 2))
-    val t831 = (and { t0, t717, t780, t786, t787, t805, t807, t808, t809, t816, t827, t829 }) implies (not((((t783 % 4294967296) - (t783 % 2)) != 0)))
-    val t832 = (and { t0, t717, t780, t786, t787, t805, t807, t808, t809, t816, t827, not(t829) }) implies ((((t783 % 4294967296) - (t783 % 2)) != 0))
-    val t833 = t783 - 2
-    val t834 = not(t829)
-    val t835 = or { t829, t834 }
-    val t836 = if (t829) t830 else t833
-    val t837 = CheckpointLocks_is_Read0(t806.result.v.maybe_guard.v)
-    val t838 = (and { t0, t717, t780, t786, t787, t805, t807, t808, not(t809), t837, t819 }) implies (not((((t818 % 4294967296) - (t818 % 2)) != 0)))
-    val t839 = (and { t0, t717, t780, t786, t787, t805, t807, t808, not(t809), t837, not(t819) }) implies ((((t818 % 4294967296) - (t818 % 2)) != 0))
-    val t840 = (and { t0, t717, t780, t786, t787, t805, t807, t808, not(t809), t837, t827, t829 }) implies (not((((t783 % 4294967296) - (t783 % 2)) != 0)))
-    val t841 = (and { t0, t717, t780, t786, t787, t805, t807, t808, not(t809), t837, t827, not(t829) }) implies ((((t783 % 4294967296) - (t783 % 2)) != 0))
-    val t842 = and { t809, t816, t827, t835 }
-    val t843 = and { not(t809), t837, t827, t835 }
-    val t844 = or { t842, t843 }
-    val t845 = if (t842) t817 else t785
-    val t846 = and { t808, t844 }
-    val t847 = not(t808)
-    val t848 = or { t846, t847 }
-    val t849 = if (t846) t836 else t783
-    val t850 = if (t846) t828 else t784
-    val t851 = if (t846) t845 else t785
-    val t852 = { tag: "Some", v: t730.v.v }
-    val t853 = t806.with("result", t852)
-    val t854 = and { t807, t848 }
-    val t855 = not(t807)
-    val t856 = or { t854, t855 }
-    val t857 = if (t854) t849 else t783
-    val t858 = if (t854) t850 else t784
-    val t859 = if (t854) t851 else t785
-    val t860 = and { t786, t787, t805, t856 }
-    val t861 = or { t860, t790 }
-    val t862 = if (t860) t853 else Pager_checkpoint_state.get(c)
-    val t863 = if (t860) t857 else t783
-    val t864 = if (t860) t858 else t784
-    val t865 = if (t860) t859 else t785
-    val t866 = if (t860) { tag: "Ok", v: { tag: "None", v: t791.v.v } } else t791
+    val t575 = t571.put(2, t574)
+    val t576 = mget(t575, 3)
+    val t577 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, not(t520) }) implies (((t576 % 2) != 0))
+    val t578 = ((t576 % 4294967296) + 18446744069414584320)
+    val t579 = t575.put(3, t578)
+    val t580 = mget(t579, 4)
+    val t581 = (and { t0, not(t1), not(t402), not(t406), t415, t417, t422, t11, t12, t427, t436, not(t439), t452, not(t455), t479, not(t482), t517, not(t520) }) implies (((t580 % 2) != 0))
+    val t582 = ((t580 % 4294967296) + 18446744069414584320)
+    val t583 = t579.put(4, t582)
+    val t584 = and { not(t439), t452, not(t455), t479, not(t482), t517, not(t520) }
+    val t585 = or { t561, t584 }
+    val t586 = if (t561) WalHeader_checkpoint_seq else t563
+    val t587 = if (t561) WalSharedMetadata_max_frame else 0
+    val t588 = if (t561) WalSharedMetadata_nbackfills else 0
+    val t589 = if (t561) t562 else t583
+    val t590 = if (t561) { tag: "LimboError_Busy", v: { max_frame: 0, nbackfills: 0, checkpoint_seq: 0, transaction_count: 0 } } else { tag: "Ok", v: { max_frame: 0, nbackfills: 0, checkpoint_seq: t563, transaction_count: WalSharedMetadata_transaction_count } }
+    val t591 = (t590.tag == "Ok")
+    val t592 = not(t591)
+    val t593 = or { t591, t592 }
+    val t594 = if (t591) t590.v.checkpoint_seq else WalFile_checkpoint_seq.get(c)
+    val t595 = if (t591) t590.v.max_frame else WalFile_max_frame.get(c)
+    val t596 = if (t591) 0 else WalFile_min_frame.get(c)
+    val t597 = if (t591) { tag: "Ok", v: 0 } else { tag: t590.tag, v: 0 }
+    val t598 = (t597.tag == "Ok")
+    val t599 = and { t12, t427, t436, t585, t593, t598 }
+    val t600 = or { t599, t13 }
+    val t601 = if (t599) t594 else WalFile_checkpoint_seq.get(c)
+    val t602 = if (t599) t595 else WalFile_max_frame.get(c)
+    val t603 = if (t599) t596 else WalFile_min_frame.get(c)
+    val t604 = if (t599) t586 else WalHeader_checkpoint_seq
+    val t605 = if (t599) t587 else WalSharedMetadata_max_frame
+    val t606 = if (t599) t588 else WalSharedMetadata_nbackfills
+    val t607 = if (t599) t589 else WalSharedRuntime_read_locks
+    val t608 = and { t422, t11, t12, t427, t436, t585, t593, not(t598) }
+    val t609 = and { t418, t419 }
+    val t610 = or { t608, t609 }
+    val t611 = if (t608) t594 else WalFile_checkpoint_seq.get(c)
+    val t612 = if (t608) t595 else WalFile_max_frame.get(c)
+    val t613 = if (t608) t596 else WalFile_min_frame.get(c)
+    val t614 = if (t608) t586 else WalHeader_checkpoint_seq
+    val t615 = if (t608) t587 else WalSharedMetadata_max_frame
+    val t616 = if (t608) t588 else WalSharedMetadata_nbackfills
+    val t617 = if (t608) t589 else WalSharedRuntime_read_locks
+    val t618 = if (t608) { tag: t597.tag, v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } } else { tag: "LimboError_Busy", v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } }
+    val t619 = CheckpointState_Finalize({ tag: "Some", v: { wal_max_frame: WalSharedMetadata_max_frame, wal_total_backfilled: WalFile_ongoing_checkpoint.get(c).max_frame, wal_checkpoint_backfilled: satsub(WalFile_ongoing_checkpoint.get(c).max_frame, (WalFile_ongoing_checkpoint.get(c).min_frame - 1)), maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } })
+    val t620 = WalFile_ongoing_checkpoint.get(c).with("state", t619)
+    val t621 = and { t422, t11, t600 }
+    val t622 = or { t621, t610 }
+    val t623 = if (t621) t601 else t611
+    val t624 = if (t621) t602 else t612
+    val t625 = if (t621) t603 else t613
+    val t626 = if (t621) t620 else WalFile_ongoing_checkpoint.get(c)
+    val t627 = if (t621) t604 else t614
+    val t628 = if (t621) t605 else t615
+    val t629 = if (t621) t606 else t616
+    val t630 = if (t621) t607 else t617
+    val t631 = if (t621) { tag: "Ok", v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } } else t618
+    val t632 = CheckpointState_is_Finalize(WalFile_ongoing_checkpoint.get(c).state)
+    val t633 = (t428 - (t428 % 2))
+    val t634 = WalSharedRuntime_read_locks.put(1, t633)
+    val t635 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, t429 }) implies (not((((t428 % 4294967296) - (t428 % 2)) != 0)))
+    val t636 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, not(t429) }) implies ((((t428 % 4294967296) - (t428 % 2)) != 0))
+    val t637 = t428 - 2
+    val t638 = WalSharedRuntime_read_locks.put(1, t637)
+    val t639 = not(t429)
+    val t640 = or { t429, t639 }
+    val t641 = if (t429) t634 else t638
+    val t642 = mget(t641, 2)
+    val t643 = ((t642 % 2) != 0)
+    val t644 = (t642 - (t642 % 2))
+    val t645 = t641.put(2, t644)
+    val t646 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, t640, t643 }) implies (not((((t642 % 4294967296) - (t642 % 2)) != 0)))
+    val t647 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, t640, not(t643) }) implies ((((t642 % 4294967296) - (t642 % 2)) != 0))
+    val t648 = t642 - 2
+    val t649 = t641.put(2, t648)
+    val t650 = not(t643)
+    val t651 = or { t643, t650 }
+    val t652 = if (t643) t645 else t649
+    val t653 = mget(t652, 3)
+    val t654 = ((t653 % 2) != 0)
+    val t655 = (t653 - (t653 % 2))
+    val t656 = t652.put(3, t655)
+    val t657 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, t640, t651, t654 }) implies (not((((t653 % 4294967296) - (t653 % 2)) != 0)))
+    val t658 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, t640, t651, not(t654) }) implies ((((t653 % 4294967296) - (t653 % 2)) != 0))
+    val t659 = t653 - 2
+    val t660 = t652.put(3, t659)
+    val t661 = not(t654)
+    val t662 = or { t654, t661 }
+    val t663 = if (t654) t656 else t660
+    val t664 = mget(t663, 4)
+    val t665 = ((t664 % 2) != 0)
+    val t666 = (t664 - (t664 % 2))
+    val t667 = t663.put(4, t666)
+    val t668 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, t640, t651, t662, t665 }) implies (not((((t664 % 4294967296) - (t664 % 2)) != 0)))
+    val t669 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t12, t640, t651, t662, not(t665) }) implies ((((t664 % 4294967296) - (t664 % 2)) != 0))
+    val t670 = t664 - 2
+    val t671 = t663.put(4, t670)
+    val t672 = not(t665)
+    val t673 = or { t665, t672 }
+    val t674 = if (t665) t667 else t671
+    val t675 = and { t12, t640, t651, t662, t673 }
+    val t676 = or { t675, t13 }
+    val t677 = if (t675) t674 else WalSharedRuntime_read_locks
+    val t678 = WalFile_ongoing_checkpoint.get(c).with("state", CheckpointState_Start)
+    val t679 = (CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).tag == "Some")
+    val t680 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, not(t679) }) implies (false)
+    val t681 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, not(t632) }) implies (false)
+    val t682 = (CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.wal_max_frame == CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.wal_total_backfilled)
+    val t683 = (CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.wal_checkpoint_backfilled > 0)
+    val t684 = CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v.with("maybe_guard", WalFile_checkpoint_guard.get(c))
+    val t685 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, t20, t40 }) implies (not((((WalSharedRuntime_write_lock % 4294967296) - (WalSharedRuntime_write_lock % 2)) != 0)))
+    val t686 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, t20, not(t40) }) implies ((((WalSharedRuntime_write_lock % 4294967296) - (WalSharedRuntime_write_lock % 2)) != 0))
+    val t687 = mget(t677, 0)
+    val t688 = ((t687 % 2) != 0)
+    val t689 = (t687 - (t687 % 2))
+    val t690 = t677.put(0, t689)
+    val t691 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, t20, t46, t688 }) implies (not((((t687 % 4294967296) - (t687 % 2)) != 0)))
+    val t692 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, t20, t46, not(t688) }) implies ((((t687 % 4294967296) - (t687 % 2)) != 0))
+    val t693 = t687 - 2
+    val t694 = t677.put(0, t693)
+    val t695 = not(t688)
+    val t696 = or { t688, t695 }
+    val t697 = if (t688) t690 else t694
+    val t698 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, t20, t46, t696, t59 }) implies (not((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0)))
+    val t699 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, t20, t46, t696, not(t59) }) implies ((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0))
+    val t700 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, not(t20), t18, t688 }) implies (not((((t687 % 4294967296) - (t687 % 2)) != 0)))
+    val t701 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, not(t20), t18, not(t688) }) implies ((((t687 % 4294967296) - (t687 % 2)) != 0))
+    val t702 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, not(t20), t18, t696, t59 }) implies (not((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0)))
+    val t703 = (and { t0, not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, not(t682), not(t683), t17, not(t20), t18, t696, not(t59) }) implies ((((WalSharedRuntime_checkpoint_lock % 4294967296) - (WalSharedRuntime_checkpoint_lock % 2)) != 0))
+    val t704 = and { t20, t46, t696, t65 }
+    val t705 = and { not(t20), t18, t696, t65 }
+    val t706 = or { t704, t705 }
+    val t707 = if (t704) t47 else WalSharedRuntime_write_lock
+    val t708 = and { t17, t706 }
+    val t709 = or { t708, t76 }
+    val t710 = if (t708) t66 else WalSharedRuntime_checkpoint_lock
+    val t711 = if (t708) t697 else t677
+    val t712 = if (t708) t707 else WalSharedRuntime_write_lock
+    val t713 = and { not(t682), t683 }
+    val t714 = and { not(t682), not(t683), t709 }
+    val t715 = or { t682, t713, t714 }
+    val t716 = if (t682) WalSharedRuntime_checkpoint_lock else if (t713) WalSharedRuntime_checkpoint_lock else t710
+    val t717 = if (t682) t677 else if (t713) t677 else t711
+    val t718 = if (t682) WalSharedRuntime_write_lock else if (t713) WalSharedRuntime_write_lock else t712
+    val t719 = if (t682) t684 else if (t713) t684 else CheckpointState_Finalize_0(WalFile_ongoing_checkpoint.get(c).state).v
+    val t720 = t678.with("state", CheckpointState_Start)
+    val t721 = and { t1, t5, t395 }
+    val t722 = and { not(t1), t402 }
+    val t723 = and { not(t1), not(t402), t406, t412 }
+    val t724 = and { not(t1), not(t402), not(t406), t415, t417, t622 }
+    val t725 = and { not(t1), not(t402), not(t406), not(t415), t632, t11, t676, t632, t679, t715 }
+    val t726 = or { t721, t722, t723, t724, t725 }
+    val t727 = if (t721) t396 else if (t722) WalFile_checkpoint_guard.get(c) else if (t723) WalFile_checkpoint_guard.get(c) else if (t724) WalFile_checkpoint_guard.get(c) else t39
+    val t728 = if (t721) WalFile_checkpoint_seq.get(c) else if (t722) WalFile_checkpoint_seq.get(c) else if (t723) WalFile_checkpoint_seq.get(c) else if (t724) t623 else WalFile_checkpoint_seq.get(c)
+    val t729 = if (t721) WalFile_max_frame.get(c) else if (t722) WalFile_max_frame.get(c) else if (t723) WalFile_max_frame.get(c) else if (t724) t624 else WalFile_max_frame.get(c)
+    val t730 = if (t721) WalFile_min_frame.get(c) else if (t722) WalFile_min_frame.get(c) else if (t723) WalFile_min_frame.get(c) else if (t724) t625 else WalFile_min_frame.get(c)
+    val t731 = if (t721) t397 else if (t722) t405 else if (t723) t413 else if (t724) t626 else t720
+    val t732 = if (t721) WalHeader_checkpoint_seq else if (t722) WalHeader_checkpoint_seq else if (t723) WalHeader_checkpoint_seq else if (t724) t627 else WalHeader_checkpoint_seq
+    val t733 = if (t721) WalSharedMetadata_max_frame else if (t722) WalSharedMetadata_max_frame else if (t723) WalSharedMetadata_max_frame else if (t724) t628 else WalSharedMetadata_max_frame
+    val t734 = if (t721) WalSharedMetadata_nbackfills else if (t722) WalSharedMetadata_nbackfills else if (t723) WalSharedMetadata_nbackfills else if (t724) t629 else WalSharedMetadata_nbackfills
+    val t735 = if (t721) t398 else if (t722) WalSharedRuntime_checkpoint_lock else if (t723) WalSharedRuntime_checkpoint_lock else if (t724) WalSharedRuntime_checkpoint_lock else t716
+    val t736 = if (t721) t399 else if (t722) WalSharedRuntime_read_locks else if (t723) WalSharedRuntime_read_locks else if (t724) t630 else t717
+    val t737 = if (t721) t400 else if (t722) WalSharedRuntime_write_lock else if (t723) WalSharedRuntime_write_lock else if (t724) WalSharedRuntime_write_lock else t718
+    val t738 = if (t721) IO_NONE else if (t722) t404 else if (t723) t414 else if (t724) IO_NONE else IO_NONE
+    val t739 = if (t721) t401 else if (t722) { tag: "Ok", v: { tag: "None", v: t719 } } else if (t723) { tag: "Ok", v: { tag: "None", v: { wal_max_frame: 0, wal_total_backfilled: 0, wal_checkpoint_backfilled: 0, maybe_guard: { tag: "None", v: CheckpointLocks_Writer }, db_truncate_sent: false, db_sync_sent: false, wal_truncate_sent: false, wal_sync_sent: false } } } else if (t724) t631 else { tag: "Ok", v: { tag: "Some", v: t719 } }
+    val t740 = (t739.tag != "Ok")
+    val t741 = { tag: "None", v: t727.v }
+    val t742 = (t727.tag == "Some")
+    val t743 = CheckpointLocks_is_Writer(t727.v)
+    val t744 = ((t737 % 2) != 0)
+    val t745 = (t737 - (t737 % 2))
+    val t746 = (and { t0, t726, t740, t742, t743, t744 }) implies (not((((t737 % 4294967296) - (t737 % 2)) != 0)))
+    val t747 = (and { t0, t726, t740, t742, t743, not(t744) }) implies ((((t737 % 4294967296) - (t737 % 2)) != 0))
+    val t748 = t737 - 2
+    val t749 = not(t744)
+    val t750 = or { t744, t749 }
+    val t751 = if (t744) t745 else t748
+    val t752 = mget(t736, 0)
+    val t753 = ((t752 % 2) != 0)
+    val t754 = (t752 - (t752 % 2))
+    val t755 = t736.put(0, t754)
+    val t756 = (and { t0, t726, t740, t742, t743, t750, t753 }) implies (not((((t752 % 4294967296) - (t752 % 2)) != 0)))
+    val t757 = (and { t0, t726, t740, t742, t743, t750, not(t753) }) implies ((((t752 % 4294967296) - (t752 % 2)) != 0))
+    val t758 = t752 - 2
+    val t759 = t736.put(0, t758)
+    val t760 = not(t753)
+    val t761 = or { t753, t760 }
+    val t762 = if (t753) t755 else t759
+    val t763 = ((t735 % 2) != 0)
+    val t764 = (t735 - (t735 % 2))
+    val t765 = (and { t0, t726, t740, t742, t743, t750, t761, t763 }) implies (not((((t735 % 4294967296) - (t735 % 2)) != 0)))
+    val t766 = (and { t0, t726, t740, t742, t743, t750, t761, not(t763) }) implies ((((t735 % 4294967296) - (t735 % 2)) != 0))
+    val t767 = t735 - 2
+    val t768 = not(t763)
+    val t769 = or { t763, t768 }
+    val t770 = if (t763) t764 else t767
+    val t771 = CheckpointLocks_is_Read0(t727.v)
+    val t772 = (and { t0, t726, t740, t742, not(t743), t771, t753 }) implies (not((((t752 % 4294967296) - (t752 % 2)) != 0)))
+    val t773 = (and { t0, t726, t740, t742, not(t743), t771, not(t753) }) implies ((((t752 % 4294967296) - (t752 % 2)) != 0))
+    val t774 = (and { t0, t726, t740, t742, not(t743), t771, t761, t763 }) implies (not((((t735 % 4294967296) - (t735 % 2)) != 0)))
+    val t775 = (and { t0, t726, t740, t742, not(t743), t771, t761, not(t763) }) implies ((((t735 % 4294967296) - (t735 % 2)) != 0))
+    val t776 = and { t743, t750, t761, t769 }
+    val t777 = and { not(t743), t771, t761, t769 }
+    val t778 = or { t776, t777 }
+    val t779 = if (t776) t751 else t737
+    val t780 = and { t742, t778 }
+    val t781 = not(t742)
+    val t782 = or { t780, t781 }
+    val t783 = if (t780) t770 else t735
+    val t784 = if (t780) t762 else t736
+    val t785 = if (t780) t779 else t737
+    val t786 = t731.with("state", CheckpointState_Start)
+    val t787 = and { t740, t782 }
+    val t788 = not(t740)
+    val t789 = or { t787, t788 }
+    val t790 = if (t787) t741 else t727
+    val t791 = if (t787) t786 else t731
+    val t792 = if (t787) t783 else t735
+    val t793 = if (t787) t784 else t736
+    val t794 = if (t787) t785 else t737
+    val t795 = (t739.tag == "Ok")
+    val t796 = (t739.v.tag == "Some")
+    val t797 = and { t795, not(t796) }
+    val t798 = not(t795)
+    val t799 = or { t797, t798 }
+    val t800 = if (t797) { tag: "Ok", v: { tag: "None", v: 0 } } else { tag: t739.tag, v: { tag: "None", v: 0 } }
+    val t801 = (t739.v.v.wal_max_frame == t739.v.v.wal_total_backfilled)
+    val t802 = Pager_checkpoint_state.get(c).with("phase", CheckpointPhase_TruncateDbFile)
+    val t803 = (t739.v.v.wal_checkpoint_backfilled == 0)
+    val t804 = ("SyncMode_Full" == "SyncMode_Off")
+    val t805 = Pager_checkpoint_state.get(c).with("phase", CheckpointPhase_Finalize)
+    val t806 = Pager_checkpoint_state.get(c).with("phase", CheckpointPhase_SyncDbFile)
+    val t807 = and { not(t803), t804 }
+    val t808 = and { not(t803), not(t804) }
+    val t809 = or { t803, t807, t808 }
+    val t810 = if (t803) t805 else if (t807) t805 else t806
+    val t811 = and { t7, t801 }
+    val t812 = and { t7, not(t801), t809 }
+    val t813 = and { not(t7), t809 }
+    val t814 = or { t811, t812, t813 }
+    val t815 = if (t811) t802 else if (t812) t810 else t810
+    val t816 = (t815.result.tag == "Some")
+    val t817 = (t815.result.v.maybe_guard.tag == "Some")
+    val t818 = CheckpointLocks_is_Writer(t815.result.v.maybe_guard.v)
+    val t819 = ((t794 % 2) != 0)
+    val t820 = (t794 - (t794 % 2))
+    val t821 = (and { t0, t726, t789, t795, t796, t814, t816, t817, t818, t819 }) implies (not((((t794 % 4294967296) - (t794 % 2)) != 0)))
+    val t822 = (and { t0, t726, t789, t795, t796, t814, t816, t817, t818, not(t819) }) implies ((((t794 % 4294967296) - (t794 % 2)) != 0))
+    val t823 = t794 - 2
+    val t824 = not(t819)
+    val t825 = or { t819, t824 }
+    val t826 = if (t819) t820 else t823
+    val t827 = mget(t793, 0)
+    val t828 = ((t827 % 2) != 0)
+    val t829 = (t827 - (t827 % 2))
+    val t830 = t793.put(0, t829)
+    val t831 = (and { t0, t726, t789, t795, t796, t814, t816, t817, t818, t825, t828 }) implies (not((((t827 % 4294967296) - (t827 % 2)) != 0)))
+    val t832 = (and { t0, t726, t789, t795, t796, t814, t816, t817, t818, t825, not(t828) }) implies ((((t827 % 4294967296) - (t827 % 2)) != 0))
+    val t833 = t827 - 2
+    val t834 = t793.put(0, t833)
+    val t835 = not(t828)
+    val t836 = or { t828, t835 }
+    val t837 = if (t828) t830 else t834
+    val t838 = ((t792 % 2) != 0)
+    val t839 = (t792 - (t792 % 2))
+    val t840 = (and { t0, t726, t789, t795, t796, t814, t816, t817, t818, t825, t836, t838 }) implies (not((((t792 % 4294967296) - (t792 % 2)) != 0)))
+    val t841 = (and { t0, t726, t789, t795, t796, t814, t816, t817, t818, t825, t836, not(t838) }) implies ((((t792 % 4294967296) - (t792 % 2)) != 0))
+    val t842 = t792 - 2
+    val t843 = not(t838)
+    val t844 = or { t838, t843 }
+    val t845 = if (t838) t839 else t842
+    val t846 = CheckpointLocks_is_Read0(t815.result.v.maybe_guard.v)
+    val t847 = (and { t0, t726, t789, t795, t796, t814, t816, t817, not(t818), t846, t828 }) implies (not((((t827 % 4294967296) - (t827 % 2)) != 0)))
+    val t848 = (and { t0, t726, t789, t795, t796, t814, t816, t817, not(t818), t846, not(t828) }) implies ((((t827 % 4294967296) - (t827 % 2)) != 0))
+    val t849 = (and { t0, t726, t789, t795, t796, t814, t816, t817, not(t818), t846, t836, t838 }) implies (not((((t792 % 4294967296) - (t792 % 2)) != 0)))
+    val t850 = (and { t0, t726, t789, t795, t796, t814, t816, t817, not(t818), t846, t836, not(t838) }) implies ((((t792 % 4294967296) - (t792 % 2)) != 0))
+    val t851 = and { t818, t825, t836, t844 }
+    val t852 = and { not(t818), t846, t836, t844 }
+    val t853 = or { t851, t852 }
+    val t854 = if (t851) t826 else t794
+    val t855 = and { t817, t853 }
+    val t856 = not(t817)
+    val t857 = or { t855, t856 }
+    val t858 = if (t855) t845 else t792
+    val t859 = if (t855) t837 else t793
+    val t860 = if (t855) t854 else t794
+    val t861 = { tag: "Some", v: t739.v.v }
+    val t862 = t815.with("result", t861)
+    val t863 = and { t816, t857 }
+    val t864 = not(t816)
+    val t865 = or { t863, t864 }
+    val t866 = if (t863) t858 else t792
+    val t867 = if (t863) t859 else t793
+    val t868 = if (t863) t860 else t794
+    val t869 = and { t795, t796, t814, t865 }
+    val t870 = or { t869, t799 }
+    val t871 = if (t869) t862 else Pager_checkpoint_state.get(c)
+    val t872 = if (t869) t866 else t792
+    val t873 = if (t869) t867 else t793
+    val t874 = if (t869) t868 else t794
+    val t875 = if (t869) { tag: "Ok", v: { tag: "None", v: t800.v.v } } else t800
     all {
       io_ready(io.get(c)),
       not(not(t0)),
       not(and { t0, t1, t5, t16, t37, t38, t82, not(t87), t2 }),
-      not(and { t0, not(t1), not(t402), t406 }),
-      WalGen_ok' = (WalGen_ok and t3 and t42 and t43 and t52 and t53 and t61 and t62 and t67 and t68 and t69 and t70 and t112 and t113 and t119 and t120 and t135 and t136 and t142 and t143 and t149 and t150 and t151 and t152 and t153 and t154 and t157 and t158 and t159 and t160 and t161 and t162 and t223 and t238 and t245 and t246 and t276 and t283 and t284 and t314 and t321 and t322 and t352 and t359 and t360 and t403 and t415 and t416 and t433 and t452 and t453 and t460 and t479 and t480 and t490 and t491 and t498 and t517 and t518 and t528 and t529 and t539 and t540 and t547 and t557 and t561 and t565 and t569 and t573 and t627 and t628 and t638 and t639 and t649 and t650 and t660 and t661 and t672 and t673 and t677 and t678 and t683 and t684 and t690 and t691 and t692 and t693 and t694 and t695 and t737 and t738 and t747 and t748 and t756 and t757 and t763 and t764 and t765 and t766 and t812 and t813 and t822 and t823 and t831 and t832 and t838 and t839 and t840 and t841),
-      Pager_checkpoint_state' = Pager_checkpoint_state.set(c, t862),
-      WalFile_checkpoint_guard' = WalFile_checkpoint_guard.set(c, t781),
-      WalFile_checkpoint_seq' = WalFile_checkpoint_seq.set(c, t719),
+      WalGen_ok' = (WalGen_ok and t3 and t42 and t43 and t52 and t53 and t61 and t62 and t67 and t68 and t69 and t70 and t112 and t113 and t119 and t120 and t135 and t136 and t142 and t143 and t149 and t150 and t151 and t152 and t153 and t154 and t157 and t158 and t159 and t160 and t161 and t162 and t223 and t238 and t245 and t246 and t276 and t283 and t284 and t314 and t321 and t322 and t352 and t359 and t360 and t403 and t408 and t423 and t424 and t441 and t460 and t461 and t468 and t487 and t488 and t498 and t499 and t506 and t525 and t526 and t536 and t537 and t547 and t548 and t555 and t565 and t569 and t573 and t577 and t581 and t635 and t636 and t646 and t647 and t657 and t658 and t668 and t669 and t680 and t681 and t685 and t686 and t691 and t692 and t698 and t699 and t700 and t701 and t702 and t703 and t746 and t747 and t756 and t757 and t765 and t766 and t772 and t773 and t774 and t775 and t821 and t822 and t831 and t832 and t840 and t841 and t847 and t848 and t849 and t850),
+      Pager_checkpoint_state' = Pager_checkpoint_state.set(c, t871),
+      WalFile_checkpoint_guard' = WalFile_checkpoint_guard.set(c, t790),
+      WalFile_checkpoint_seq' = WalFile_checkpoint_seq.set(c, t728),
       WalFile_dirty' = WalFile_dirty,
-      WalFile_max_frame' = WalFile_max_frame.set(c, t720),
+      WalFile_max_frame' = WalFile_max_frame.set(c, t729),
       WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
-      WalFile_min_frame' = WalFile_min_frame.set(c, t721),
-      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint.set(c, t782),
+      WalFile_min_frame' = WalFile_min_frame.set(c, t730),
+      WalFile_ongoing_checkpoint' = WalFile_ongoing_checkpoint.set(c, t791),
       WalFile_transaction_count' = WalFile_transaction_count,
       WalFile_write_lock_held' = WalFile_write_lock_held,
-      WalHeader_checkpoint_seq' = t723,
-      WalSharedMetadata_max_frame' = t724,
-      WalSharedMetadata_nbackfills' = t725,
+      WalHeader_checkpoint_seq' = t732,
+      WalSharedMetadata_max_frame' = t733,
+      WalSharedMetadata_nbackfills' = t734,
       WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
-      WalSharedRuntime_checkpoint_lock' = t863,
-      WalSharedRuntime_read_locks' = t864,
-      WalSharedRuntime_write_lock' = t865,
-      io' = io.set(c, if (t866.tag == "Ok") t729 else IO_ERR),
+      WalSharedRuntime_checkpoint_lock' = t872,
+      WalSharedRuntime_read_locks' = t873,
+      WalSharedRuntime_write_lock' = t874,
+      io' = io.set(c, if (t875.tag == "Ok") t738 else IO_ERR),
       InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
       WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
       WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
@@ -2899,7 +2907,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/wal.rs:5555 (WalFile::determine_max_safe_checkpoint_frame)
+  // from core/storage/wal.rs:5569 (WalFile::determine_max_safe_checkpoint_frame)
   action WalFile_determine_max_safe_checkpoint_frame(c: str): bool = {
     val t0 = (WalSharedMetadata_max_frame <= 4294967295)
     val t1 = mget(WalSharedRuntime_read_locks, 1)
@@ -3083,7 +3091,7 @@ module wal_gen {
     }
   }
 
-  // from core/storage/wal.rs:5608 (WalFile::restart_log)
+  // from core/storage/wal.rs:5622 (WalFile::restart_log)
   action WalFile_restart_log(c: str): bool = {
     val t0 = mget(WalSharedRuntime_read_locks, 1)
     val t1 = ((t0 % 2) != 0)
@@ -3427,7 +3435,7 @@ module wal_gen {
   // ABSTRACT core/storage/wal.rs:5105 hash=6df0afa4952dcfc7
   pure def WalFile_frame_offset(frame_id) = 2 * frame_id
 
-  // ABSTRACT core/storage/wal.rs:5823 hash=410861f3808f23b8
+  // ABSTRACT core/storage/wal.rs:5837 hash=410861f3808f23b8
   pure def has_frames_to_checkpoint(min_frame, max_frame) = max_frame >= min_frame
 
 }

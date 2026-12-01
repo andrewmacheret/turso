@@ -5352,12 +5352,28 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::Processing. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
-    #[quint(env)]
+    #[quint(inline)]
     fn checkpoint_processing(&self, pager: &Pager) -> IOResultOr<Option<CheckpointResult>> {
+        let mut ongoing_chkpt = self.ongoing_checkpoint.write();
+        if let Some(c) = self.checkpoint_backfill_batch(pager, &mut ongoing_chkpt)? {
+            io_yield_one!(c);
+        }
+        ongoing_chkpt.state = CheckpointState::DetermineResult;
+        Ok(IOResult::Done(None))
+    }
+
+    /// One batch of the backfill: it collects the finished reads and writes and issues new
+    /// ones. It returns the completion to wait for, or None when every frame of the checkpoint
+    /// is in the DB file. The model copies all frames with one I/O.
+    #[quint(io = "backfill", io_file = "db", io_poll)]
+    fn checkpoint_backfill_batch(
+        &self,
+        pager: &Pager,
+        ongoing_chkpt: &mut OngoingCheckpoint,
+    ) -> Result<Option<Completion>> {
         // Gather I/O completions using a completion group
         let mut nr_completions = 0;
         let mut group = CompletionGroup::new(|_| {});
-        let mut ongoing_chkpt = self.ongoing_checkpoint.write();
 
         // Process completed reads into current batch
         if ongoing_chkpt.process_pending_reads()? {
@@ -5373,7 +5389,7 @@ impl WalFile {
                 .collect();
             pager.io.cancel(&to_cancel)?;
             pager.io.drain_completions(&to_cancel)?;
-            return Err(LimboError::CompletionError(e).into());
+            return Err(LimboError::CompletionError(e));
         }
         // Remove completed writes only after the error check, so that a
         // failed batch is never counted as backfilled.
@@ -5431,18 +5447,16 @@ impl WalFile {
             }
         }
         if nr_completions > 0 {
-            io_yield_one!(group.build());
+            Ok(Some(group.build()))
         } else if ongoing_chkpt.complete() {
-            ongoing_chkpt.state = CheckpointState::DetermineResult;
+            Ok(None)
         } else {
             // This should be impossible now so we treat it as logic error.
             mark_unlikely();
-            return Err(LimboError::InternalError(
+            Err(LimboError::InternalError(
                 "checkpoint stuck: no inflight completions but not complete".into(),
-            )
-            .into());
+            ))
         }
-        Ok(IOResult::Done(None))
     }
 
     /// One step of checkpoint_inner in CheckpointState::DetermineResult. It returns `Done(None)`

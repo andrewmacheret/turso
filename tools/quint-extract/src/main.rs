@@ -1217,6 +1217,18 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// Submit the I/O `op` on `file`: the connection must have no pending I/O.
+    fn submit_io(&mut self, mut p: Path, op: &str, file: &str) -> Path {
+        let cur = self.read_var(&p, &io_place());
+        self.assert(&p, format!("({cur}.st == \"none\")"));
+        self.write_var(
+            &mut p,
+            &io_place(),
+            format!("{{ op: \"{op}\", file: \"{file}\", arg: 0, st: \"pending\" }}"),
+        );
+        p
+    }
+
     fn fork(&mut self, p: Path, c: &str) -> (Option<Path>, Option<Path>) {
         match c {
             "true" => (Some(p), None),
@@ -2492,19 +2504,33 @@ impl<'a> Ex<'a> {
                 .position(|a| matches!(a, FnArg::Typed(t) if matches!(&*t.pat, Pat::Ident(pi) if pi.ident == fparam)));
             let is_result =
                 matches!(&f.sig.output, syn::ReturnType::Type(_, t) if tyname(t) == "Result");
-            return self.with_vals(p, args, move |s, mut p, vs| {
+            let poll = qa.has("io_poll");
+            return self.with_vals(p, args, move |s, p, vs| {
                 let fixed = Val::Str(fparam.clone());
                 let fv = fi.map_or(&fixed, |i| &vs[i]);
                 let Val::Str(file) = fv else {
                     s.fail(format!("io file is not a #[quint(file)] field: {fv:?}"))
                 };
-                let cur = s.read_var(&p, &io_place());
-                s.assert(&p, format!("({cur}.st == \"none\")"));
-                s.write_var(
-                    &mut p,
-                    &io_place(),
-                    format!("{{ op: \"{op}\", file: \"{file}\", arg: 0, st: \"pending\" }}"),
-                );
+                let file = file.clone();
+                // `io_poll`: the fn returns Ok(None) when the I/O that it submitted in an earlier
+                // step completed, and else submits the I/O and returns Ok(Some(_)). The check
+                // reads the I/O state before the step consumed it.
+                if poll {
+                    let done = format!("(io.get(c).op == \"{op}\" and io.get(c).st == \"ok\")");
+                    let (pd, ps) = s.fork(p, &done);
+                    let mut out = vec![];
+                    if let Some(pd) = pd {
+                        let none = Val::Variant("None".into(), None);
+                        out.push((pd, Out::V(Val::Variant("Ok".into(), Some(Box::new(none))))));
+                    }
+                    if let Some(ps) = ps {
+                        let some = Val::Variant("Some".into(), Some(Box::new(Val::Opaque)));
+                        let ps = s.submit_io(ps, &op, &file);
+                        out.push((ps, Out::V(Val::Variant("Ok".into(), Some(Box::new(some))))));
+                    }
+                    return out;
+                }
+                let p = s.submit_io(p, &op, &file);
                 let r = if is_result {
                     Val::Variant("Ok".into(), Some(Box::new(Val::Opaque)))
                 } else {

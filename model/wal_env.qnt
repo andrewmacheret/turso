@@ -179,24 +179,9 @@ module wal_env {
   // ---- checkpoint (pager.rs checkpoint_inner, wal.rs checkpoint_dispatch) ----
   // The generated Pager_checkpoint_phase_* actions run the pager phases. In
   // CheckpointPhase::Checkpoint, each one runs one WAL step (wal.rs checkpoint_dispatch). The
-  // WAL step Processing is an env fn: Ckpt_backfill models it.
+  // WAL step Processing submits one "backfill" I/O on "db" (wal.rs checkpoint_backfill_batch).
   action Ckpt_start(c: str, m: CheckpointMode): bool = all {
     drv.get(c).ph == "idle", Pager_checkpoint_phase_start(c, m), fs' = fs, gh' = gh, drv' = drv,
-  }
-  // Processing (wal.rs checkpoint_processing): copy frames min_frame..=max_frame to the DB
-  // cache in frame order.
-  action Ckpt_backfill(c: str): bool = {
-    val oc = WalFile_ongoing_checkpoint.get(c)
-    val fr = range(oc.min_frame, oc.max_frame + 1).select(f => has_frame(f))
-    all {
-      io_ready(io.get(c)),
-      CheckpointPhase_is_Checkpoint(Pager_checkpoint_state.get(c).phase),
-      CheckpointState_is_Processing(oc.state),
-      WalGen_set_ongoing_checkpoint(c, oc.with("state", CheckpointState_DetermineResult)),
-      fs' = fr.foldl(fs, (s, f) => fs_pwrite(s, "db", frame(f).page, frame(f).txn)),
-      gh' = gh.with("bf_upto", oc.max_frame),
-      drv' = drv,
-    }
   }
   // DetermineResult and Finalize of the WAL. restart_log runs in DetermineResult: the
   // backfilled frames are then no longer in the WAL.
@@ -221,7 +206,16 @@ module wal_env {
   // ---- completion of the pending I/O (fs.qnt) ----
   action Env_io_ok(c: str): bool = all {
     io.get(c).st == "pending", WalGen_set_io(c, io.get(c).with("st", "ok")),
-    fs' = fs_io_ok(fs, io.get(c)), gh' = gh, drv' = drv,
+    fs' = if (io.get(c).op == "backfill") backfill(c) else fs_io_ok(fs, io.get(c)),
+    gh' = if (io.get(c).op == "backfill") gh.with("bf_upto", WalFile_ongoing_checkpoint.get(c).max_frame) else gh,
+    drv' = drv,
+  }
+  // The "backfill" I/O (wal.rs checkpoint_backfill_batch) copies the frames
+  // min_frame..=max_frame of the checkpoint to the DB cache in frame order.
+  def backfill(c: str): Fs = {
+    val oc = WalFile_ongoing_checkpoint.get(c)
+    range(oc.min_frame, oc.max_frame + 1).select(f => has_frame(f))
+      .foldl(fs, (s, f) => fs_pwrite(s, "db", frame(f).page, frame(f).txn))
   }
   action Env_io_err(c: str): bool = {
     nondet part = fs_dirty_of(fs, io.get(c).file).powerset().oneOf()
@@ -290,7 +284,7 @@ module wal_env {
       Drv_begin_read(c), Drv_read_result(c), Drv_end_read(c), Drv_begin_write(c),
       Drv_write_result(c), Drv_append(c, p, b), Env_pwrite_err(c), Env_complete_sync_ok(c),
       Env_complete_sync_err(c), Drv_commit(c), Drv_rollback(c), Drv_end_write(c),
-      Ckpt_start(c, m), Ckpt_backfill(c),
+      Ckpt_start(c, m),
       Ckpt_step(c), Ckpt_sync_db(c), Ckpt_publish(c), Ckpt_finalize(c), Ckpt_cleanup(c),
       Env_io_ok(c), Env_io_err(c), Env_crash,
     }
