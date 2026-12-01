@@ -454,9 +454,9 @@ expect @tursopg {
     none
 }
 
-# tursopg has no || for jsonb values, so || joins the texts of the result of
-# -> and of the string literal, where PostgreSQL joins jsonb values.
-@compat-gap "operator:jsonb -> text"
+# -> gives jsonb, so || joins jsonb values on its result. The result has no
+# white space between its tokens (A-45).
+@compat-gap "type:jsonb"
 test jsonb-arrow-result-is-text {
     SELECT ('{"a":[1]}'::jsonb -> 'a') || '[2]';
 }
@@ -464,7 +464,7 @@ expect {
     [1, 2]
 }
 expect @tursopg {
-    [1][2]
+    [1,2]
 }
 
 # @>

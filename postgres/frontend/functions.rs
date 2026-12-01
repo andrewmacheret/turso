@@ -415,6 +415,9 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "jsonb_field_text"(FunctionArity::Exact(2), true) => {
             exec_jsonb_field_text(args[0].get_value(), args[1].get_value())?
         },
+        "jsonb_concat"(FunctionArity::Exact(2), true) => {
+            exec_jsonb_concat(args[0].get_value(), args[1].get_value())?
+        },
         "jsonb_delete"(FunctionArity::Exact(2), true) => exec_jsonb_delete(&args[0], &args[1])?,
         "jsonb_contains"(FunctionArity::Exact(2), true) => {
             exec_jsonb_contains(args[0].get_value(), args[1].get_value())?
@@ -1129,6 +1132,73 @@ pub(crate) fn exec_json_each(value: &Value, rows: &mut Vec<[Value; 2]>) -> Resul
             Value::build_text(value.to_string()),
         ]);
     })
+}
+
+/// PostgreSQL's `jsonb || jsonb`, which is also its function jsonb_concat().
+/// Two objects give an object with the fields of both, and of two fields with
+/// the same name, the field of the right object counts. Otherwise, a value
+/// that is not an array counts as an array with one element, and the result
+/// is an array with the elements of both: `'[1]' || '2'` is `[1,2]`, and
+/// `'{"a":1}' || '[2]'` is `[{"a":1},2]`. Only the top level is joined. The
+/// fields keep their order: first the fields of the left object, then the new
+/// fields of the right object. The jsonb values come as the text that the
+/// json() of core writes, with no white space between their tokens, and the
+/// result keeps that form.
+fn exec_jsonb_concat(left: &Value, right: &Value) -> Result<Option<Jsonb>> {
+    let (left, right) = match (left, right) {
+        (Value::Null, _) | (_, Value::Null) => return Ok(None),
+        (Value::Text(left), Value::Text(right)) => (left.as_str(), right.as_str()),
+        // The operator gives the function two jsonb values, which read as
+        // text.
+        _ => {
+            return Err(undefined_function(
+                "jsonb_concat",
+                &[pg_type_name(left), pg_type_name(right)],
+            ))
+        }
+    };
+    for json in [left, right] {
+        serde_json::from_str::<serde::de::IgnoredAny>(json).map_err(|_| invalid_json())?;
+    }
+    let mut out = String::new();
+    match (json_members(left)?, json_members(right)?) {
+        (JsonMembers::Object(left), JsonMembers::Object(right)) => push_json_object(
+            last_field_of_each_name(left.into_iter().chain(right)),
+            &mut out,
+        ),
+        (left_members, right_members) => {
+            let mut elements = Vec::new();
+            for (json, members) in [(left, left_members), (right, right_members)] {
+                match members {
+                    JsonMembers::Array(array_elements) => elements.extend(array_elements),
+                    // A value that is not an array is one element.
+                    _ => elements.push(json),
+                }
+            }
+            push_json_array(&elements, &mut out);
+        }
+    }
+    Ok(Some(Jsonb(out)))
+}
+
+/// The fields `fields` with one field for each name, as `||` joins two
+/// objects: of two fields with the same name, the last one counts, at the
+/// place of the first one.
+fn last_field_of_each_name<'a>(
+    fields: impl IntoIterator<Item = (JsonName<'a>, &'a str)>,
+) -> Vec<(JsonName<'a>, &'a str)> {
+    let mut unique: Vec<(JsonName<'a>, &'a str)> = Vec::new();
+    let mut places = std::collections::HashMap::<String, usize>::new();
+    for (name, value) in fields {
+        match places.get(&name.decoded) {
+            Some(&place) => unique[place] = (name, value),
+            None => {
+                places.insert(name.decoded.clone(), unique.len());
+                unique.push((name, value));
+            }
+        }
+    }
+    unique
 }
 
 /// What `jsonb - x` deletes from a jsonb value.
