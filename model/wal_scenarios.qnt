@@ -48,6 +48,22 @@ module wal_scenarios {
       Ckpt_truncate_wal("c1"), Ckpt_finalize("c1"), Ckpt_cleanup("c1"),
     }
   }
+  // c0 commits, and an I/O of the commit fails. c1 reads at the same time.
+  action step_errored_reader = {
+    nondet p = PAGES.oneOf()
+    any {
+      Drv_begin_read("c0"), Drv_read_result("c0"), Drv_end_read("c0"), Drv_begin_write("c0"),
+      Drv_write_result("c0"), Drv_write_page("c0", p), Drv_commit_step("c0"),
+      Env_io_ok("c0"), Env_io_err("c0"), Drv_commit_failed("c0"), Drv_rollback("c0"),
+      Drv_end_write("c0"),
+      Drv_begin_read("c1"), Drv_read_result("c1"), Drv_end_read("c1"),
+    }
+  }
+  // c1 reads while the WAL holds a frame of a failed commit, before any crash. A violation
+  // is the witness that ErroredInvisibleBeforeCrash does not hold vacuously.
+  val WitErroredOverlap = not(gh.crashed) and drv.get("c1").ph == "read"
+    and gh.errored.exists(t => 1.to(MAXF).exists(f => has_frame(f) and frame(f).txn == t))
+  val NotErroredOverlap = not(WitErroredOverlap)
   // A TRUNCATE checkpoint ended after it truncated and synced the WAL file. A violation is
   // the witness.
   val NotTruncateDone = not(WalHeader_checkpoint_seq > 0 and gh.acked.size() > 0
