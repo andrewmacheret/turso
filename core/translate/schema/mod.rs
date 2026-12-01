@@ -709,8 +709,74 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        // Leaf nodes and other expressions: no nested comparisons to validate
-        _ => {}
+        ast::Expr::Cast {
+            expr: inner,
+            type_name: _,
+        }
+        | ast::Expr::Collate(inner, _)
+        | ast::Expr::IsNull(inner)
+        | ast::Expr::NotNull(inner)
+        | ast::Expr::InSelect {
+            lhs: inner,
+            not: _,
+            rhs: _,
+        }
+        | ast::Expr::FieldAccess {
+            base: inner,
+            field: _,
+            resolved: _,
+        } => {
+            validate_check_types_in_expr(inner, columns, resolver)?;
+        }
+        ast::Expr::Like {
+            lhs,
+            rhs,
+            escape,
+            not: _,
+            op: _,
+        } => {
+            validate_check_types_in_expr(lhs, columns, resolver)?;
+            validate_check_types_in_expr(rhs, columns, resolver)?;
+            if let Some(escape) = escape {
+                validate_check_types_in_expr(escape, columns, resolver)?;
+            }
+        }
+        ast::Expr::InTable {
+            lhs,
+            args,
+            not: _,
+            rhs: _,
+        } => {
+            validate_check_types_in_expr(lhs, columns, resolver)?;
+            for arg in args {
+                validate_check_types_in_expr(arg, columns, resolver)?;
+            }
+        }
+        ast::Expr::Subscript { base, index } => {
+            validate_check_types_in_expr(base, columns, resolver)?;
+            validate_check_types_in_expr(index, columns, resolver)?;
+        }
+        ast::Expr::Array { elements } | ast::Expr::MergedColumn(elements) => {
+            for e in elements {
+                validate_check_types_in_expr(e, columns, resolver)?;
+            }
+        }
+        // Leaves, and subqueries, which a CHECK constraint cannot contain
+        ast::Expr::Id(_)
+        | ast::Expr::Name(_)
+        | ast::Expr::Qualified(_, _)
+        | ast::Expr::DoublyQualified(_, _, _)
+        | ast::Expr::Literal(_)
+        | ast::Expr::Variable(_)
+        | ast::Expr::Register { .. }
+        | ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Default
+        | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::Raise(_, _)
+        | ast::Expr::Exists(_)
+        | ast::Expr::Subquery(_)
+        | ast::Expr::SubqueryResult { .. } => {}
     }
     Ok(())
 }

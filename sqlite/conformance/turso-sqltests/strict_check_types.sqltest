@@ -169,6 +169,67 @@ expect {
     42
 }
 
+# A comparison inside ISNULL, NOTNULL, CAST, COLLATE or LIKE gets the same
+# type check as a comparison at the top of the CHECK expression.
+
+@requires strict "uses STRICT tables"
+test nested-notnull-mismatch-error {
+    CREATE TABLE t(a INTEGER CHECK((a = 'x') NOTNULL)) STRICT;
+}
+expect error {
+    type mismatch
+}
+
+@requires strict "uses STRICT tables"
+test nested-not-null-mismatch-error {
+    CREATE TABLE t(a INTEGER CHECK((a = 'x') NOT NULL)) STRICT;
+}
+expect error {
+    type mismatch
+}
+
+@requires strict "uses STRICT tables"
+test nested-isnull-mismatch-error {
+    CREATE TABLE t(a INTEGER CHECK((a = 'x') ISNULL)) STRICT;
+}
+expect error {
+    type mismatch
+}
+
+@requires strict "uses STRICT tables"
+test nested-cast-mismatch-error {
+    CREATE TABLE t(a INTEGER CHECK(CAST(a = 'x' AS INTEGER))) STRICT;
+}
+expect error {
+    type mismatch
+}
+
+@requires strict "uses STRICT tables"
+test nested-collate-mismatch-error {
+    CREATE TABLE t(a INTEGER CHECK((a = 'x') COLLATE BINARY)) STRICT;
+}
+expect error {
+    type mismatch
+}
+
+@requires strict "uses STRICT tables"
+test nested-like-mismatch-error {
+    CREATE TABLE t(a INTEGER CHECK((a = 'x') LIKE '1')) STRICT;
+}
+expect error {
+    type mismatch
+}
+
+@requires strict "uses STRICT tables"
+test nested-notnull-valid {
+    CREATE TABLE t(a INTEGER CHECK((a = 1) NOTNULL)) STRICT;
+    INSERT INTO t VALUES(1);
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+
 @requires strict "uses STRICT tables"
 test null-comparison-valid {
     CREATE TABLE t(a INTEGER CHECK(a != NULL)) STRICT;
