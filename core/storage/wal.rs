@@ -3319,6 +3319,7 @@ pub enum CheckpointLockSource {
 /// Exclusive lock on read-mark slots 1-N again. These are immediately released after being taken (RESTART and TRUNCATE only).
 /// All of the above use blocking locks.
 impl CheckpointLocks {
+    #[quint(inline)]
     fn new(coordination: Arc<dyn WalCoordination>, mode: CheckpointMode) -> Result<Self> {
         let guard = coordination.acquire_checkpoint_guard(mode)?;
         Ok(match guard {
@@ -3332,6 +3333,7 @@ impl CheckpointLocks {
     /// returned guard owns checkpoint/read0/write as appropriate, and on error
     /// the coordination backend releases the held checkpoint lock before
     /// returning.
+    #[quint(env)]
     fn from_held_vacuum_checkpoint_lock(coordination: Arc<dyn WalCoordination>) -> Result<Self> {
         let guard = coordination.acquire_vacuum_checkpoint_guard_from_held_lock()?;
         Ok(match guard {
@@ -4382,6 +4384,7 @@ impl Wal for WalFile {
     }
 
     #[instrument(err, skip_all, level = Level::DEBUG)]
+    #[quint(io = "sync", io_file = "wal")]
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion> {
         tracing::debug!("wal_sync");
         let syncing = self.syncing.clone();
@@ -5218,7 +5221,7 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::Start. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
-    #[quint(env)]
+    #[quint(inline)]
     fn checkpoint_start(
         &self,
         mode: CheckpointMode,
@@ -5292,14 +5295,7 @@ impl WalFile {
         tracing::debug!(
             "checkpoint_inner::Start: min_frame={oc_min_frame}, max_frame={oc_max_frame}"
         );
-        let mut to_checkpoint = if oc_max_frame < oc_min_frame {
-            Vec::new()
-        } else {
-            self.coordination
-                .try_iter_latest_frames(oc_min_frame, oc_max_frame)?
-        };
-        // sort by frame_id for read locality
-        to_checkpoint.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+        let to_checkpoint = self.frames_to_checkpoint(oc_min_frame, oc_max_frame)?;
         // Every frame we are about to backfill must be durable in
         // the WAL before it may be copied into the database file:
         // commits under synchronous=NORMAL do not fsync the WAL,
@@ -5308,7 +5304,8 @@ impl WalFile {
         // checkpoint locks), so it covers exactly the frames that
         // will be backfilled. Skipped only under synchronous=OFF,
         // which forgoes crash durability entirely.
-        let needs_wal_sync = !to_checkpoint.is_empty() && sync_mode != SyncMode::Off;
+        let needs_wal_sync = has_frames_to_checkpoint(&to_checkpoint, oc_min_frame, oc_max_frame)
+            && sync_mode != SyncMode::Off;
         {
             let mut oc = self.ongoing_checkpoint.write();
             oc.pages_to_checkpoint = to_checkpoint;
@@ -5330,9 +5327,23 @@ impl WalFile {
         Ok(IOResult::Done(None))
     }
 
+    /// The (page id, frame id) pairs that a checkpoint of frames min_frame..=max_frame copies
+    /// to the DB file: the latest frame of each page, sorted by frame id for read locality.
+    #[quint(opaque)]
+    fn frames_to_checkpoint(&self, min_frame: u64, max_frame: u64) -> Result<Vec<(u64, u64)>> {
+        let mut frames = if max_frame < min_frame {
+            Vec::new()
+        } else {
+            self.coordination
+                .try_iter_latest_frames(min_frame, max_frame)?
+        };
+        frames.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+        Ok(frames)
+    }
+
     /// One step of checkpoint_inner in CheckpointState::SyncWal. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
-    #[quint(env)]
+    #[quint(inline)]
     fn checkpoint_sync_wal(&self, pager: &Pager) -> IOResultOr<Option<CheckpointResult>> {
         let c = self.sync(pager.get_sync_type())?;
         self.ongoing_checkpoint.write().state = CheckpointState::Processing;
@@ -5696,6 +5707,7 @@ impl WalFile {
         }
     }
 
+    #[quint(inline)]
     fn acquire_proper_checkpoint_guard(
         &self,
         mode: CheckpointMode,
@@ -5836,6 +5848,14 @@ fn read_exact_bytes_from_file(
 }
 
 #[cfg(host_shared_wal)]
+/// Whether a checkpoint of frames min_frame..=max_frame copies any frame. The WAL holds every
+/// frame of the range, so `frames` is empty only when the range is empty.
+#[quint(abstract(spec = "max_frame >= min_frame", body_hash = "410861f3808f23b8"))]
+fn has_frames_to_checkpoint(frames: &[(u64, u64)], min_frame: u64, max_frame: u64) -> bool {
+    let _ = (min_frame, max_frame);
+    !frames.is_empty()
+}
+
 fn read_validated_wal_header_from_file(
     io: &Arc<dyn IO>,
     file: &Arc<dyn File>,

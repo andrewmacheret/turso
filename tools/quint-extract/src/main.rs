@@ -1686,6 +1686,7 @@ impl<'a> Ex<'a> {
                         let e: Expr = input.parse()?;
                         let _: syn::Token![,] = input.parse()?;
                         let pat = Pat::parse_multi_with_leading_vert(input)?;
+                        let _: Option<syn::Token![,]> = input.parse()?;
                         Ok((e, pat))
                     })
                     .unwrap_or_else(|e| self.fail(e));
@@ -2017,7 +2018,8 @@ impl<'a> Ex<'a> {
                             let err = match &v {
                                 Val::Variant(_, Some(e)) => (**e).clone(),
                                 Val::Q(e, _) => q(format!("{e}.tag")),
-                                _ => Val::Opaque,
+                                // The error of an opaque call: the model does not know which.
+                                _ => Val::Str("Err".into()),
                             };
                             out.push((
                                 p,
@@ -2388,6 +2390,9 @@ impl<'a> Ex<'a> {
             }
             "drop" => return vec![(p, Out::V(Val::Unit))],
             "IOResult::Done" => return self.ev(p, args[0]),
+            // Pending I/O is `Done(None)` in the model, as for io_yield_one. The I/O itself is
+            // already submitted, so the completions are not evaluated.
+            "IOResult::IO" => return vec![(p, Out::V(Val::Variant("None".into(), None)))],
             "std::mem::replace" | "mem::replace" => {
                 let Expr::Reference(r) = args[0] else {
                     self.fail("mem::replace of a non-reference")
@@ -2478,21 +2483,20 @@ impl<'a> Ex<'a> {
                 .get("io_file")
                 .cloned()
                 .unwrap_or_else(|| self.fail(format!("{ty}::{name}: io without io_file")));
+            // `io_file` names the parameter that holds the file, or else the file itself.
             let fi = f
                 .sig
                 .inputs
                 .iter()
                 .filter(|a| matches!(a, FnArg::Typed(_)))
-                .position(|a| matches!(a, FnArg::Typed(t) if matches!(&*t.pat, Pat::Ident(pi) if pi.ident == fparam)))
-                .unwrap_or_else(|| self.fail(format!("{ty}::{name}: no parameter {fparam}")));
+                .position(|a| matches!(a, FnArg::Typed(t) if matches!(&*t.pat, Pat::Ident(pi) if pi.ident == fparam)));
             let is_result =
                 matches!(&f.sig.output, syn::ReturnType::Type(_, t) if tyname(t) == "Result");
             return self.with_vals(p, args, move |s, mut p, vs| {
-                let Val::Str(file) = &vs[fi] else {
-                    s.fail(format!(
-                        "io file is not a #[quint(file)] field: {:?}",
-                        vs[fi]
-                    ))
+                let fixed = Val::Str(fparam.clone());
+                let fv = fi.map_or(&fixed, |i| &vs[i]);
+                let Val::Str(file) = fv else {
+                    s.fail(format!("io file is not a #[quint(file)] field: {fv:?}"))
                 };
                 let cur = s.read_var(&p, &io_place());
                 s.assert(&p, format!("({cur}.st == \"none\")"));
@@ -2591,7 +2595,17 @@ impl<'a> Ex<'a> {
             _ => None,
         };
         let ret_rty = match &sig.output {
-            syn::ReturnType::Type(_, t) => Some(rty(t)),
+            syn::ReturnType::Type(_, t) => Some(
+                rty(t)
+                    .split_inclusive(['<', '>'])
+                    .map(|s| match s.strip_prefix("Self") {
+                        Some(rest) if rest.is_empty() || rest.starts_with('>') => {
+                            format!("{self_ty}{rest}")
+                        }
+                        _ => s.to_string(),
+                    })
+                    .collect::<String>(),
+            ),
             _ => None,
         };
         self.ret_ty.push(ret_rty.clone());
@@ -3102,6 +3116,10 @@ impl<'a> Ex<'a> {
                             None => Val::Opaque,
                         };
                         binds.push((pi.ident.to_string(), fv));
+                    } else if !matches!(&*fp.pat, Pat::Wild(_) | Pat::Rest(_)) {
+                        // The model does not hold this field, and fixes an Option field to
+                        // None: a refutable pattern such as `Some(x)` never matches.
+                        return vec![(p, None)];
                     }
                 }
                 self.pmatch_ctor(p, v, &ctor, sub.as_ref())

@@ -179,50 +179,23 @@ module wal_env {
   // ---- checkpoint (pager.rs checkpoint_inner, wal.rs checkpoint_dispatch) ----
   // The generated Pager_checkpoint_phase_* actions run the pager phases. In
   // CheckpointPhase::Checkpoint, each one runs one WAL step (wal.rs checkpoint_dispatch). The
-  // WAL steps Start, SyncWal and Processing are env fns: the drivers below model them.
+  // WAL step Processing is an env fn: Ckpt_backfill models it.
   action Ckpt_start(c: str, m: CheckpointMode): bool = all {
     drv.get(c).ph == "idle", Pager_checkpoint_phase_start(c, m), fs' = fs, gh' = gh, drv' = drv,
   }
-  // CheckpointState::Start (wal.rs checkpoint_start). Only one connection runs it at a time,
-  // because the generated acquire_checkpoint_guard result variable is shared.
-  action Ckpt_acquire(c: str): bool = all {
-    drv.get(c).ph == "idle", gh.ck_owner == "", io_ready(io.get(c)),
-    CheckpointPhase_is_Checkpoint(Pager_checkpoint_state.get(c).phase),
-    CheckpointState_is_Start(WalFile_ongoing_checkpoint.get(c).state),
-    InProcessWalCoordination_acquire_checkpoint_guard(ckpt_mode(c)),
-    fs' = fs, gh' = gh.with("ck_owner", c),
-    drv' = drv.set(c, drv.get(c).with("ph", "ck_acq")),
-  }
-  // An error (Busy) of the step is the error of the pager step: the pager then runs
-  // cleanup_after_checkpoint_failure.
-  action Ckpt_acquired(c: str): bool = {
-    val r = InProcessWalCoordination_acquire_checkpoint_guard_ret
-    all {
-      drv.get(c).ph == "ck_acq", fs' = fs,
-      // CheckpointLocks::new (wal.rs) stores the guard in WalFile.checkpoint_guard.
-      if (r.tag == "Ok") all {
-        WalGen_set_checkpoint_guard(c, { tag: "Some", v:
-          if (r.v == CoordinationCheckpointGuardKind_Writer) CheckpointLocks_Writer else CheckpointLocks_Read0 }),
-        gh' = gh.with("ck_kind", r.v).with("ck_owner", ""),
-        drv' = drv.set(c, drv.get(c).with("ph", "ck_det")),
-      } else all { WalGen_set_io(c, IO_ERR), gh' = gh.with("ck_owner", ""), drv' = drv.set(c, IDLE) },
-    }
-  }
-  action Ckpt_determine(c: str): bool = all {
-    drv.get(c).ph == "ck_det", WalFile_determine_max_safe_checkpoint_frame(c), goto(c, "ck_bf"),
-  }
-  // Processing: copy frames nbackfills+1..safe to the DB cache in frame order.
+  // Processing (wal.rs checkpoint_processing): copy frames min_frame..=max_frame to the DB
+  // cache in frame order.
   action Ckpt_backfill(c: str): bool = {
-    val safe = WalFile_determine_max_safe_checkpoint_frame_ret.get(c)
-    val nb = WalSharedMetadata_nbackfills
-    val fr = range(nb + 1, safe + 1).select(f => has_frame(f))
+    val oc = WalFile_ongoing_checkpoint.get(c)
+    val fr = range(oc.min_frame, oc.max_frame + 1).select(f => has_frame(f))
     all {
-      drv.get(c).ph == "ck_bf",
-      WalGen_set_ongoing_checkpoint(c,
-        { min_frame: nb + 1, max_frame: safe, state: CheckpointState_DetermineResult }),
+      io_ready(io.get(c)),
+      CheckpointPhase_is_Checkpoint(Pager_checkpoint_state.get(c).phase),
+      CheckpointState_is_Processing(oc.state),
+      WalGen_set_ongoing_checkpoint(c, oc.with("state", CheckpointState_DetermineResult)),
       fs' = fr.foldl(fs, (s, f) => fs_pwrite(s, "db", frame(f).page, frame(f).txn)),
-      gh' = gh.with("bf_upto", safe),
-      drv' = drv.set(c, IDLE),
+      gh' = gh.with("bf_upto", oc.max_frame),
+      drv' = drv,
     }
   }
   // DetermineResult and Finalize of the WAL. restart_log runs in DetermineResult: the
@@ -317,7 +290,7 @@ module wal_env {
       Drv_begin_read(c), Drv_read_result(c), Drv_end_read(c), Drv_begin_write(c),
       Drv_write_result(c), Drv_append(c, p, b), Env_pwrite_err(c), Env_complete_sync_ok(c),
       Env_complete_sync_err(c), Drv_commit(c), Drv_rollback(c), Drv_end_write(c),
-      Ckpt_start(c, m), Ckpt_acquire(c), Ckpt_acquired(c), Ckpt_determine(c), Ckpt_backfill(c),
+      Ckpt_start(c, m), Ckpt_backfill(c),
       Ckpt_step(c), Ckpt_sync_db(c), Ckpt_publish(c), Ckpt_finalize(c), Ckpt_cleanup(c),
       Env_io_ok(c), Env_io_err(c), Env_crash,
     }
