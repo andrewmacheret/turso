@@ -10,6 +10,8 @@
 //!   Fields whose type is another `state` struct are followed. Other fields are abstracted away.
 //! - struct `state, per_conn`: as `state`, but each variable is a map from connection to value.
 //! - struct `record`: a Quint record type; fields marked `skip` are dropped.
+//! - struct `newtype`: a tuple struct with one field that the model represents as that field.
+//!   Its methods marked `inline` are inlined on places of the struct type.
 //! - enum `sum`: a Quint sum type with variants `Enum_Variant`.
 //! - field `var`, `var, init = "<rust expr>"`, `skip`, `dyn_impl = "<Type>"`.
 //! - fn `action`, `ret`, `inline`, `opaque`, `args(p = "<rust expr>")`, `nondet(p = "<quint set>")`.
@@ -104,7 +106,8 @@ struct Model {
     fns: HashMap<(String, String), FnDef>,
     trait_defaults: HashMap<(String, String), FnDef>,
     impls_of: HashMap<String, Vec<String>>,
-    consts: HashMap<String, Expr>,
+    /// const name -> (value, declared type)
+    consts: HashMap<String, (Expr, String)>,
 }
 
 /// Name of the type after references and transparent wrappers are removed.
@@ -198,12 +201,11 @@ impl Model {
                 let fields = s
                     .fields
                     .iter()
-                    .filter_map(|f| {
-                        Some(FieldDef {
-                            name: f.ident.as_ref()?.to_string(),
-                            ty: f.ty.clone(),
-                            qa: qattr(&f.attrs).unwrap_or_default(),
-                        })
+                    .enumerate()
+                    .map(|(i, f)| FieldDef {
+                        name: f.ident.as_ref().map_or_else(|| i.to_string(), |n| n.to_string()),
+                        ty: f.ty.clone(),
+                        qa: qattr(&f.attrs).unwrap_or_default(),
                     })
                     .collect();
                 let line = s.ident.span().start().line;
@@ -260,7 +262,7 @@ impl Model {
                             }
                         }
                         syn::ImplItem::Const(c) => {
-                            self.consts.insert(format!("{ty}::{}", c.ident), c.expr);
+                            self.consts.insert(format!("{ty}::{}", c.ident), (c.expr, tyname(&c.ty)));
                         }
                         _ => {}
                     }
@@ -288,7 +290,7 @@ impl Model {
                 }
             }
             Item::Const(c) => {
-                self.consts.insert(c.ident.to_string(), *c.expr);
+                self.consts.insert(c.ident.to_string(), (*c.expr, tyname(&c.ty)));
             }
             _ => {}
         }
@@ -300,6 +302,13 @@ impl Model {
 
     fn is_record(&self, ty: &str) -> bool {
         self.structs.get(ty).is_some_and(|s| s.qa.has("record"))
+    }
+
+    /// The field type of a `newtype` struct.
+    fn newtype_inner(&self, ty: &str) -> Option<&Type> {
+        let s = self.structs.get(ty).filter(|s| s.qa.has("newtype"))?;
+        assert_eq!(s.fields.len(), 1, "newtype {ty} must have one field");
+        Some(&s.fields[0].ty)
     }
 
     fn find_fn(&self, ty: &str, m: &str) -> Option<&FnDef> {
@@ -324,7 +333,6 @@ impl Model {
             "bool" | "AtomicBool" => return Some("bool".into()),
             "()" => return Some("int".into()),
             "LimboError" => return Some("str".into()),
-            "TursoRwLock" => return Some("TursoRwLock".into()),
             "Option" | "Result" => {
                 let inner = generic_arg(t).map(|a| self.qty(a)).unwrap_or(Some("int".into()))?;
                 return Some(format!("{{ tag: str, v: {inner} }}"));
@@ -334,6 +342,9 @@ impl Model {
         if let Type::Array(a) = t {
             return Some(format!("int -> {}", self.qty(&a.elem)?));
         }
+        if let Some(inner) = self.newtype_inner(&n) {
+            return self.qty(inner);
+        }
         if self.enums.contains_key(&n) || self.is_record(&n) {
             return Some(n);
         }
@@ -342,6 +353,9 @@ impl Model {
 
     fn default_q(&self, t: &Type) -> String {
         let n = tyname(t);
+        if let Some(inner) = self.newtype_inner(&n) {
+            return self.default_q(inner);
+        }
         if is_int_ty(&n) || n == "()" {
             return "0".into();
         }
@@ -472,6 +486,10 @@ struct Ex<'a> {
     tmp: usize,
     self_ty: Vec<String>,
     ctx: String,
+    /// Quint expression -> name of the `val` that holds it.
+    hoisted: HashMap<String, String>,
+    /// Quint expression -> bit range [lo, hi) that holds all of its set bits.
+    bits: HashMap<String, (u32, u32)>,
 }
 
 fn is_simple(e: &str) -> bool {
@@ -507,6 +525,51 @@ fn info_depth(v: &Val) -> usize {
     }
 }
 
+/// Width in bits of an unsigned integer type.
+fn width(ty: &str) -> Option<u32> {
+    match ty {
+        "u8" => Some(8),
+        "u16" => Some(16),
+        "u32" | "AtomicU32" => Some(32),
+        "u64" | "usize" | "AtomicU64" | "AtomicUsize" | "NonZeroUsize" => Some(64),
+        _ => None,
+    }
+}
+
+fn pow2(k: u32) -> String {
+    (1i128 << k).to_string()
+}
+
+fn val_ty(v: &Val) -> Option<String> {
+    match v {
+        Val::Q(_, t) => t.clone(),
+        _ => None,
+    }
+}
+
+/// True if the statement is compiled only with `cfg(debug_assertions)`. The model follows a
+/// release build.
+fn debug_only(s: &Stmt) -> bool {
+    let attrs: &[syn::Attribute] = match s {
+        Stmt::Local(l) => &l.attrs,
+        Stmt::Macro(m) => &m.attrs,
+        Stmt::Expr(e, _) => match e {
+            Expr::Block(x) => &x.attrs,
+            Expr::If(x) => &x.attrs,
+            Expr::Call(x) => &x.attrs,
+            Expr::MethodCall(x) => &x.attrs,
+            Expr::Macro(x) => &x.attrs,
+            Expr::Assign(x) => &x.attrs,
+            _ => &[],
+        },
+        Stmt::Item(_) => &[],
+    };
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg")
+            && matches!(&a.meta, syn::Meta::List(l) if l.tokens.to_string() == "debug_assertions")
+    })
+}
+
 fn int_lit(v: &Val) -> Option<i128> {
     match v {
         Val::Q(s, _) => s.parse().ok(),
@@ -523,9 +586,17 @@ impl<'a> Ex<'a> {
         if is_simple(&e) {
             return e;
         }
+        // The expressions are pure, so one `val` can stand for each copy of an expression.
+        if let Some(n) = self.hoisted.get(&e) {
+            return n.clone();
+        }
         let n = format!("t{}", self.tmp);
         self.tmp += 1;
         self.binds.push(format!("val {n} = {e}"));
+        if let Some(b) = self.bits.get(&e).copied() {
+            self.bits.insert(n.clone(), b);
+        }
+        self.hoisted.insert(e, n.clone());
         n
     }
 
@@ -574,14 +645,15 @@ impl<'a> Ex<'a> {
         p.st.insert(vp.name.clone(), new);
     }
 
-    /// True if a place of this Rust type is read on use (it is not an atomic, a lock or an array).
-    fn plain(ty: &str) -> bool {
-        !(ty.starts_with("Atomic") || ty == "TursoRwLock" || ty.starts_with('['))
+    /// True if a place of this Rust type is read on use (it is not an atomic, a newtype or an
+    /// array).
+    fn plain(&self, ty: &str) -> bool {
+        !(ty.starts_with("Atomic") || self.m.newtype_inner(ty).is_some() || ty.starts_with('['))
     }
 
     fn rv(&mut self, p: &Path, v: Val) -> Val {
         match v {
-            Val::Var(vp) if Self::plain(&vp.ty) => {
+            Val::Var(vp) if self.plain(&vp.ty) => {
                 let e = self.read_var(p, &vp);
                 Val::Q(e, Some(vp.ty))
             }
@@ -939,9 +1011,12 @@ impl<'a> Ex<'a> {
             "u64::MAX" | "usize::MAX" => return Some(q("18446744073709551615")),
             _ => {}
         }
-        let e = self.m.consts.get(name)?.clone();
+        let (e, ty) = self.m.consts.get(name)?.clone();
         let mut p = Path { conds: vec![], st: BTreeMap::new(), locals: vec![vec![]] };
-        Some(self.ev1(&mut p, &e))
+        Some(match self.ev1(&mut p, &e) {
+            Val::Q(x, None) if is_int_ty(&ty) => Val::Q(x, Some(ty)),
+            v => v,
+        })
     }
 
     fn path_val(&mut self, p: &Path, path: &syn::Path) -> Val {
@@ -986,9 +1061,43 @@ impl<'a> Ex<'a> {
             if let Some(r) = r {
                 return q(r);
             }
+            let ty = val_ty(&a).or_else(|| val_ty(&b));
+            let wrap = |r: i128| match ty.as_deref().and_then(width) {
+                Some(w) => r & ((1i128 << w) - 1),
+                None => r,
+            };
+            let r = match op {
+                BinOp::BitAnd(_) => Some(x & y),
+                BinOp::BitOr(_) => Some(x | y),
+                BinOp::BitXor(_) => Some(x ^ y),
+                BinOp::Shl(_) if (0..64).contains(&y) => Some(wrap(x << y)),
+                BinOp::Shr(_) if (0..64).contains(&y) => Some(x >> y),
+                _ => None,
+            };
+            if let Some(r) = r {
+                return Val::Q(r.to_string(), ty);
+            }
         }
         if matches!(a, Val::Opaque) || matches!(b, Val::Opaque) {
             return Val::Opaque;
+        }
+        match op {
+            BinOp::BitAnd(_) => {
+                if let Some(m) = int_lit(&b) {
+                    return self.bit_and(&a, m);
+                }
+                if let Some(m) = int_lit(&a) {
+                    return self.bit_and(&b, m);
+                }
+                self.fail(format!("`&` without a constant mask: {a:?} & {b:?}"));
+            }
+            BinOp::BitOr(_) => return self.bit_or(&a, &b),
+            BinOp::Shl(_) | BinOp::Shr(_) => {
+                let k = int_lit(&b).unwrap_or_else(|| self.fail("shift by a non-constant"));
+                let k = u32::try_from(k).unwrap_or_else(|_| self.fail("negative shift"));
+                return if matches!(op, BinOp::Shl(_)) { self.shl(&a, k) } else { self.shr(&a, k) };
+            }
+            _ => {}
         }
         let ty = match &a {
             Val::Q(_, t) => t.clone(),
@@ -1011,11 +1120,109 @@ impl<'a> Ex<'a> {
         Val::Q(format!("({x} {s} {y})"), if arith { ty } else { None })
     }
 
+    /// Bit range [lo, hi) that holds all set bits of `v`.
+    fn bits_of(&self, v: &Val) -> Option<(u32, u32)> {
+        if let Some(n) = int_lit(v) {
+            return match n {
+                0 => Some((0, 0)),
+                n if n > 0 => Some((n.trailing_zeros(), 128 - n.leading_zeros())),
+                _ => None,
+            };
+        }
+        let Val::Q(e, t) = v else { return None };
+        self.bits.get(e).copied().or_else(|| t.as_deref().and_then(width).map(|w| (0, w)))
+    }
+
+    fn with_bits(&mut self, e: String, ty: Option<String>, b: (u32, u32)) -> Val {
+        if b.0 >= b.1 {
+            return Val::Q("0".into(), ty);
+        }
+        self.bits.insert(e.clone(), b);
+        Val::Q(e, ty)
+    }
+
+    fn known_bits(&self, v: &Val, op: &str) -> (u32, u32) {
+        self.bits_of(v).unwrap_or_else(|| self.fail(format!("`{op}` on a value of unknown width: {v:?}")))
+    }
+
+    /// `x & mask` for a mask with contiguous bits [lo, hi): `x % 2^hi - x % 2^lo`.
+    fn bit_and(&mut self, x: &Val, mask: i128) -> Val {
+        let ty = val_ty(x);
+        if mask == 0 {
+            return Val::Q("0".into(), ty);
+        }
+        let lo = mask.trailing_zeros();
+        let hi = 128 - mask.leading_zeros();
+        if mask < 0 || mask.count_ones() != hi - lo {
+            self.fail(format!("`&` with a mask that is not one range of bits: {mask}"));
+        }
+        let (xlo, xhi) = self.known_bits(x, "&");
+        let e = self.to_q(x, None).unwrap();
+        let a = if hi < xhi { format!("({e} % {})", pow2(hi)) } else { e.clone() };
+        let r = if lo > xlo { format!("({a} - ({e} % {}))", pow2(lo)) } else { a };
+        self.with_bits(r, ty, (lo.max(xlo), hi.min(xhi)))
+    }
+
+    /// `a | b` for operands with disjoint bit ranges, or with one operand that is one bit.
+    fn bit_or(&mut self, a: &Val, b: &Val) -> Val {
+        let ty = val_ty(a).or_else(|| val_ty(b));
+        let (ba, bb) = (self.known_bits(a, "|"), self.known_bits(b, "|"));
+        if ba.0 >= ba.1 {
+            return b.clone();
+        }
+        if bb.0 >= bb.1 {
+            return a.clone();
+        }
+        let (ea, eb) = (self.to_q(a, None).unwrap(), self.to_q(b, None).unwrap());
+        if ba.1 <= bb.0 || bb.1 <= ba.0 {
+            return self.with_bits(format!("({ea} + {eb})"), ty, (ba.0.min(bb.0), ba.1.max(bb.1)));
+        }
+        let one_bit = |v: &Val| int_lit(v).filter(|n| n.count_ones() == 1).map(|n| n.trailing_zeros());
+        let (e, xb, k) = match (one_bit(a), one_bit(b)) {
+            (_, Some(k)) => (ea, ba, k),
+            (Some(k), _) => (eb, bb, k),
+            _ => self.fail(format!("`|` of values that may share bits: {a:?} | {b:?}")),
+        };
+        let bit = if k == 0 { format!("({e} % 2)") } else { format!("(({e} / {}) % 2)", pow2(k)) };
+        let r = format!("({e} + (if ({bit} == 0) {} else 0))", pow2(k));
+        self.with_bits(r, ty, (xb.0.min(k), xb.1.max(k + 1)))
+    }
+
+    fn shr(&mut self, x: &Val, k: u32) -> Val {
+        let (lo, hi) = self.known_bits(x, ">>");
+        if k == 0 {
+            return x.clone();
+        }
+        let e = self.to_q(x, None).unwrap();
+        self.with_bits(format!("({e} / {})", pow2(k)), val_ty(x), (lo.saturating_sub(k), hi.saturating_sub(k)))
+    }
+
+    fn shl(&mut self, x: &Val, k: u32) -> Val {
+        let ty = val_ty(x);
+        let w = ty
+            .as_deref()
+            .and_then(width)
+            .unwrap_or_else(|| self.fail(format!("`<<` on {x:?}, whose type has no width")));
+        let (lo, hi) = self.known_bits(x, "<<");
+        if k == 0 || lo >= hi {
+            return x.clone();
+        }
+        let e = self.to_q(x, None).unwrap();
+        if hi + k <= w {
+            self.with_bits(format!("({e} * {})", pow2(k)), ty, (lo + k, hi + k))
+        } else {
+            self.with_bits(format!("(({e} * {}) % {})", pow2(k), pow2(w)), ty, ((lo + k).min(w), w))
+        }
+    }
+
     fn ev_block(&mut self, p: Path, b: &Block) -> Res {
         let mut p = p;
         p.locals.push(vec![]);
         let mut cur: Res = vec![(p, Out::V(Val::Unit))];
         for (i, s) in b.stmts.iter().enumerate() {
+            if debug_only(s) {
+                continue;
+            }
             let last = i + 1 == b.stmts.len();
             let mut next = vec![];
             for (p, o) in cur {
@@ -1140,7 +1347,7 @@ impl<'a> Ex<'a> {
             Expr::Paren(x) => self.ev(p, &x.expr),
             Expr::Group(x) => self.ev(p, &x.expr),
             Expr::Reference(x) => self.ev(p, &x.expr),
-            Expr::Cast(x) => self.ev(p, &x.expr),
+            Expr::Cast(x) => self.ev_cast(p, x),
             Expr::Path(x) => {
                 let v = self.path_val(&p, &x.path);
                 vec![(p, Out::V(v))]
@@ -1197,6 +1404,13 @@ impl<'a> Ex<'a> {
                 let r = match (&u.op, &v) {
                     (UnOp::Deref(_), _) => v,
                     (_, Val::Opaque) => Val::Opaque,
+                    (UnOp::Not(_), Val::Q(_, Some(t))) if int_lit(&v).is_some() && width(t).is_some() => {
+                        let w = width(t).unwrap();
+                        Val::Q((((1i128 << w) - 1) ^ int_lit(&v).unwrap()).to_string(), Some(t.clone()))
+                    }
+                    (UnOp::Not(_), Val::Q(_, None)) if int_lit(&v).is_some() => {
+                        s.fail("`!` on an integer literal of unknown width")
+                    }
                     (UnOp::Not(_), _) => {
                         let c = s.cond_of(&v);
                         q(not(&c))
@@ -1210,6 +1424,22 @@ impl<'a> Ex<'a> {
                 vec![(p, Out::V(r))]
             }),
             Expr::Binary(b) => match b.op {
+                BinOp::AddAssign(_) | BinOp::SubAssign(_) => {
+                    let n = match &*b.left {
+                        Expr::Path(lp) if lp.path.get_ident().is_some() => lp.path.get_ident().unwrap().to_string(),
+                        _ => self.fail("compound assignment to a non-local"),
+                    };
+                    let op: BinOp = if matches!(b.op, BinOp::AddAssign(_)) {
+                        BinOp::Add(Default::default())
+                    } else {
+                        BinOp::Sub(Default::default())
+                    };
+                    self.with_vals(p, &[&b.left, &b.right], |s, mut p, vs| {
+                        let r = s.binop(&op, vs[0].clone(), vs[1].clone());
+                        p.assign(&n, r);
+                        vec![(p, Out::V(Val::Unit))]
+                    })
+                }
                 BinOp::And(_) | BinOp::Or(_) => {
                     let is_and = matches!(b.op, BinOp::And(_));
                     let mut out = vec![];
@@ -1365,6 +1595,7 @@ impl<'a> Ex<'a> {
             Expr::Break(_) => vec![(p, Out::Brk)],
             Expr::Continue(_) => vec![(p, Out::Cont)],
             Expr::ForLoop(f) => self.ev_for(p, f),
+            Expr::While(w) => self.ev_while(p, w),
             Expr::Macro(m) => self.ev_macro(p, &m.mac),
             Expr::Try(t) => {
                 let mut out = vec![];
@@ -1427,7 +1658,7 @@ impl<'a> Ex<'a> {
                     let mut p = p;
                     match place {
                         Val::Opaque => {}
-                        Val::Var(vp) if Self::plain(&vp.ty) => {
+                        Val::Var(vp) if self.plain(&vp.ty) => {
                             let v = self
                                 .to_q(&vs[1], None)
                                 .unwrap_or_else(|| self.fail("store of opaque value"));
@@ -1448,9 +1679,40 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// `x as T` for an unsigned integer type T: a value that may not fit in T is reduced
+    /// modulo 2^width(T).
+    fn ev_cast(&mut self, p: Path, x: &syn::ExprCast) -> Res {
+        let target = tyname(&x.ty);
+        let Some(w) = width(&target) else { return self.ev(p, &x.expr) };
+        let mut out = vec![];
+        for (p, o) in self.ev(p, &x.expr) {
+            let v = match o {
+                Out::V(v) => self.rv(&p, v),
+                o => {
+                    out.push((p, o));
+                    continue;
+                }
+            };
+            let r = match (&v, int_lit(&v)) {
+                (_, Some(n)) if n >= 0 => Val::Q((n & ((1i128 << w) - 1)).to_string(), Some(target.clone())),
+                (Val::Q(e, _), None) => match self.bits_of(&v) {
+                    Some((lo, hi)) if hi <= w => self.with_bits(e.clone(), Some(target.clone()), (lo, hi)),
+                    _ if w < 64 => self.with_bits(format!("({e} % {})", pow2(w)), Some(target.clone()), (0, w)),
+                    _ => Val::Q(e.clone(), Some(target.clone())),
+                },
+                _ => v,
+            };
+            out.push((p, Out::V(r)));
+        }
+        out
+    }
+
     fn lit(&self, l: &Lit) -> Val {
         match l {
-            Lit::Int(i) => q(i.base10_digits().to_string()),
+            Lit::Int(i) => {
+                let sfx = i.suffix();
+                Val::Q(i.base10_digits().to_string(), (!sfx.is_empty()).then(|| sfx.to_string()))
+            }
             Lit::Bool(b) => q(b.value.to_string()),
             Lit::Str(s) => Val::Str(s.value()),
             _ => self.fail("unsupported literal"),
@@ -1463,6 +1725,10 @@ impl<'a> Ex<'a> {
             Member::Unnamed(i) => {
                 return match base {
                     Val::Tuple(vs) => vs[i.index as usize].clone(),
+                    Val::Var(vp) if i.index == 0 && self.m.newtype_inner(&vp.ty).is_some() => {
+                        let ty = tyname(self.m.newtype_inner(&vp.ty).unwrap());
+                        Val::Var(VarPlace { ty, ..vp })
+                    }
                     Val::Opaque => Val::Opaque,
                     _ => self.fail("tuple field on non-tuple"),
                 }
@@ -1664,7 +1930,7 @@ impl<'a> Ex<'a> {
     fn method_on(&mut self, p: Path, recv: Val, m: &str, mc: &syn::ExprMethodCall) -> Res {
         let args: Vec<&Expr> = mc.args.iter().collect();
         let recv = match recv {
-            Val::Var(vp) if Self::plain(&vp.ty) => self.rv(&p, Val::Var(vp)),
+            Val::Var(vp) if self.plain(&vp.ty) => self.rv(&p, Val::Var(vp)),
             v => v,
         };
         match &recv {
@@ -1676,39 +1942,9 @@ impl<'a> Ex<'a> {
                 let ty = ty.clone();
                 self.call_fn(p, &ty, m, Some(recv.clone()), &args)
             }
-            Val::Var(vp) if vp.ty == "TursoRwLock" => {
-                let vp = vp.clone();
-                let m = m.to_string();
-                self.with_vals(p, &args, move |s, mut p, vs| {
-                    let cur = s.read_var(&p, &vp);
-                    let cur = s.hoist(cur);
-                    let r = match m.as_str() {
-                        "read" | "write" | "upgrade" => {
-                            let r = format!("Lock_{m}_ok({cur})");
-                            s.write_var(&mut p, &vp, format!("Lock_{m}({cur})"));
-                            q(r)
-                        }
-                        "unlock" => {
-                            s.assert(&p, format!("Lock_unlock_ok({cur})"));
-                            s.write_var(&mut p, &vp, format!("Lock_unlock({cur})"));
-                            Val::Unit
-                        }
-                        "downgrade" => {
-                            s.write_var(&mut p, &vp, format!("Lock_downgrade({cur})"));
-                            Val::Unit
-                        }
-                        "set_value_exclusive" => {
-                            let v = s.to_q(&vs[0], None).unwrap();
-                            s.assert(&p, format!("{cur}.writer"));
-                            s.write_var(&mut p, &vp, format!("{cur}.with(\"value\", {v})"));
-                            Val::Unit
-                        }
-                        "get_value" => q(format!("{cur}.value")),
-                        "is_write_locked" => q(format!("{cur}.writer")),
-                        _ => s.fail(format!("TursoRwLock::{m}")),
-                    };
-                    vec![(p, Out::V(r))]
-                })
+            Val::Var(vp) if self.m.newtype_inner(&vp.ty).is_some() => {
+                let ty = vp.ty.clone();
+                self.call_fn(p, &ty, m, Some(recv.clone()), &args)
             }
             Val::Var(vp) => {
                 let vp = vp.clone();
@@ -1717,7 +1953,7 @@ impl<'a> Ex<'a> {
                     let cur = s.read_var(&p, &vp);
                     let base_ty = vp.ty.trim_start_matches("Atomic").to_lowercase();
                     let r = match m.as_str() {
-                        "load" => Val::Q(cur, Some(base_ty)),
+                        "load" => Val::Q(s.hoist(cur), Some(base_ty)),
                         "store" => {
                             let v = s.to_q(&vs[0], None).unwrap_or_else(|| s.fail("store of opaque value"));
                             s.write_var(&mut p, &vp, v);
@@ -1729,10 +1965,31 @@ impl<'a> Ex<'a> {
                             s.write_var(&mut p, &vp, format!("{cur} + {v}"));
                             q(cur)
                         }
+                        "fetch_sub" => {
+                            let cur = s.hoist(cur);
+                            let v = s.to_q(&vs[0], None).unwrap();
+                            s.write_var(&mut p, &vp, format!("{cur} - {v}"));
+                            Val::Q(cur, Some(base_ty))
+                        }
+                        "fetch_and" => {
+                            let cur = s.hoist(cur);
+                            let mask = int_lit(&vs[0]).unwrap_or_else(|| s.fail("fetch_and with a non-constant mask"));
+                            let old = Val::Q(cur.clone(), Some(base_ty.clone()));
+                            let new = s.bit_and(&old, mask);
+                            let new = s.to_q(&new, None).unwrap();
+                            s.write_var(&mut p, &vp, new);
+                            old
+                        }
                         "compare_exchange" => {
                             let cur = s.hoist(cur);
                             let a = s.to_q(&vs[0], None).unwrap();
                             let b = s.to_q(&vs[1], None).unwrap();
+                            // An action is one atomic step, so a CAS against the value that
+                            // this action loaded always succeeds.
+                            if a == cur {
+                                s.write_var(&mut p, &vp, b);
+                                return vec![(p, Out::V(Val::Variant("Ok".into(), Some(Box::new(Val::Q(cur, Some(base_ty)))))))];
+                            }
                             let ok = s.hoist(format!("{cur} == {a}"));
                             s.write_var(&mut p, &vp, format!("if ({ok}) {b} else {cur}"));
                             Val::Q(
@@ -2124,11 +2381,57 @@ impl<'a> Ex<'a> {
         done.extend(active.into_iter().map(|p| (p, Out::V(Val::Unit))));
         self.merge(done)
     }
+
+    /// Unrolls a `while` loop until no path stays in the loop. A path stays only while the
+    /// condition can hold, so a CAS retry loop whose CAS cannot fail in one atomic step ends
+    /// after one iteration.
+    fn ev_while(&mut self, p: Path, w: &syn::ExprWhile) -> Res {
+        let mut active = vec![p];
+        let mut done: Res = vec![];
+        for _ in 0..MAX_WHILE_ITERS {
+            if active.is_empty() {
+                break;
+            }
+            let mut next: Res = vec![];
+            for p in active {
+                for (p, o) in self.ev(p, &w.cond) {
+                    let v = match o {
+                        Out::V(v) => self.rv(&p, v),
+                        o => {
+                            done.push((p, o));
+                            continue;
+                        }
+                    };
+                    let c = self.cond_of(&v);
+                    let (t, f) = self.fork(p, &c);
+                    if let Some(f) = f {
+                        done.push((f, Out::V(Val::Unit)));
+                    }
+                    let Some(t) = t else { continue };
+                    for (p, o) in self.ev_block(t, &w.body) {
+                        match o {
+                            Out::V(_) | Out::Cont => next.push((p, Out::V(Val::Unit))),
+                            Out::Brk => done.push((p, Out::V(Val::Unit))),
+                            o => done.push((p, o)),
+                        }
+                    }
+                }
+            }
+            active = self.merge(next).into_iter().map(|(p, _)| p).collect();
+        }
+        if !active.is_empty() {
+            self.fail(format!("while loop runs more than {MAX_WHILE_ITERS} iterations"));
+        }
+        self.merge(done)
+    }
 }
 
 struct Action {
     text: String,
 }
+
+/// Iterations of a `while` loop that the extractor unrolls before it stops with an error.
+const MAX_WHILE_ITERS: usize = 16;
 
 fn quint_param_ty(m: &Model, t: &Type) -> Option<String> {
     m.qty(t)
@@ -2148,6 +2451,8 @@ fn gen_action(m: &Model, vars: &BTreeMap<String, VarInfo>, ret_vars: &mut Vec<(S
         tmp: 0,
         self_ty: vec![ty.clone()],
         ctx: aname.clone(),
+        hoisted: HashMap::new(),
+        bits: HashMap::new(),
     };
     let mut params = vec![];
     if per_conn {
@@ -2277,7 +2582,20 @@ fn main() {
     let _ = writeln!(out, "// GENERATED by tools/quint-extract from {}. Do not edit.", files.join(", "));
     let _ = writeln!(out, "// Regenerate: cargo run -p quint-extract -- {} > model/wal_gen.qnt", files.join(" "));
     let _ = writeln!(out, "module wal_gen {{");
-    let _ = writeln!(out, "  import wal_prelude.* from \"./wal_prelude\"\n");
+    let elems: BTreeSet<String> = vars
+        .values()
+        .filter_map(|vi| match &vi.rust_ty {
+            Type::Array(a) => Some(m.qty(&a.elem).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert!(elems.len() <= 1, "array state variables with different element types: {elems:?}");
+    if let Some(vi) = vars.values().find(|vi| matches!(vi.rust_ty, Type::Array(_))) {
+        let Type::Array(a) = &vi.rust_ty else { unreachable!() };
+        let (t, d) = (m.qty(&a.elem).unwrap(), m.default_q(&a.elem));
+        let _ = writeln!(out, "  pure def mget(m: int -> {t}, k: int): {t} = if (m.keys().contains(k)) m.get(k) else {d}");
+    }
+    let _ = writeln!(out, "  pure def satsub(a: int, b: int): int = if (a > b) a - b else 0\n");
     let cs: Vec<String> = (0..conns).map(|i| format!("\"c{i}\"")).collect();
     let _ = writeln!(out, "  pure val CONNS = Set({})\n", cs.join(", "));
     for en in &m.enum_order {
@@ -2337,14 +2655,13 @@ fn main() {
         let _ = writeln!(out, "  var {rn}: {t}");
     }
     let _ = writeln!(out);
-    let mut ex = Ex { m: &m, vars: &vars, binds: vec![], nondets: vec![], asserts: vec![], tmp: 0, self_ty: vec![], ctx: "init".into() };
-    let _ = writeln!(out, "  action WalGen_init: bool = all {{");
-    let _ = writeln!(out, "    WalGen_ok' = true,");
+    let mut ex = Ex { m: &m, vars: &vars, binds: vec![], nondets: vec![], asserts: vec![], tmp: 0, self_ty: vec![], ctx: "init".into(), hoisted: HashMap::new(), bits: HashMap::new() };
+    let mut inits = vec![];
     for (vn, vi) in &vars {
         let v = match (&vi.init, vi.qty.as_str()) {
-            (Some(init), qt) if qt.starts_with("int -> TursoRwLock") => {
+            (Some(init), qt) if qt.starts_with("int -> ") => {
                 let e: Expr = syn::parse_str(init).expect("init");
-                let Expr::Array(a) = e else { panic!("{vn}: init of a lock array must be an array of values") };
+                let Expr::Array(a) = e else { panic!("{vn}: init of an array must be an array of values") };
                 let mut p = Path { conds: vec![], st: BTreeMap::new(), locals: vec![vec![]] };
                 let items: Vec<String> = a
                     .elems
@@ -2352,7 +2669,7 @@ fn main() {
                     .enumerate()
                     .map(|(i, x)| {
                         let v = ex.ev1(&mut p, x);
-                        format!("{i} -> {{ readers: 0, writer: false, value: {} }}", ex.to_q(&v, None).unwrap())
+                        format!("{i} -> {}", ex.to_q(&v, None).unwrap())
                     })
                     .collect();
                 format!("Map({})", items.join(", "))
@@ -2363,11 +2680,21 @@ fn main() {
                 let v = ex.ev1(&mut p, &e);
                 ex.to_q(&v, None).unwrap()
             }
-            (None, "TursoRwLock") => "LOCK_FREE".into(),
             (None, _) => m.default_q(&vi.rust_ty),
         };
+        let v = if vi.init.is_some() {
+            let _ = writeln!(out, "  pure val {vn}_INIT = {v}");
+            format!("{vn}_INIT")
+        } else {
+            v
+        };
         let v = if vi.per_conn { format!("CONNS.mapBy(_ => {v})") } else { v };
-        let _ = writeln!(out, "    {vn}' = {v},");
+        inits.push(format!("    {vn}' = {v},"));
+    }
+    let _ = writeln!(out, "\n  action WalGen_init: bool = all {{");
+    let _ = writeln!(out, "    WalGen_ok' = true,");
+    for l in inits {
+        let _ = writeln!(out, "{l}");
     }
     for (rn, _, d, pc) in &ret_vars {
         let v = if *pc { format!("CONNS.mapBy(_ => {d})") } else { d.clone() };
