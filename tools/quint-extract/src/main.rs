@@ -118,6 +118,8 @@ struct Model {
     trait_defaults: HashMap<(String, String), FnDef>,
     /// "Enum_Variant.field" -> the `dyn_impl` type of that named variant field.
     variant_dyn: HashMap<String, String>,
+    /// "Enum_Variant" -> the name of the `#[quint(payload)]` field of that named variant.
+    variant_payload: HashMap<String, String>,
     impls_of: HashMap<String, Vec<String>>,
     /// const name -> (value, declared type)
     consts: HashMap<String, (Expr, String)>,
@@ -173,6 +175,31 @@ fn unwrap_ty(t: &Type) -> &Type {
         }
         _ => t,
     }
+}
+
+/// True for `x.read()`, `x.write()` or `x.lock()`: a lock guard, which is a place.
+fn is_guard(e: &Expr) -> bool {
+    matches!(e, Expr::MethodCall(mc)
+        if mc.args.is_empty() && matches!(mc.method.to_string().as_str(), "read" | "write" | "lock"))
+}
+
+/// Rust type name that keeps the type argument of Option, Result and IOResultOr, so
+/// that the payload of a value of that type has a type too.
+fn rty(t: &Type) -> String {
+    let t = unwrap_ty(t);
+    let n = tyname(t);
+    if matches!(n.as_str(), "Option" | "Result" | "IOResultOr") {
+        if let Some(a) = generic_arg(t) {
+            return format!("{n}<{}>", rty(a));
+        }
+    }
+    n
+}
+
+/// The type argument of a type name that `rty` made.
+fn inner_ty(t: &str) -> Option<String> {
+    let i = t.find('<')?;
+    t[i + 1..].strip_suffix('>').map(String::from)
 }
 
 fn generic_arg(t: &Type) -> Option<&Type> {
@@ -268,6 +295,12 @@ impl Model {
                     .map(|v| {
                         if let syn::Fields::Named(nf) = &v.fields {
                             for fd in &nf.named {
+                                if qattr(&fd.attrs).is_some_and(|a| a.has("payload")) {
+                                    self.variant_payload.insert(
+                                        format!("{name}_{}", v.ident),
+                                        fd.ident.as_ref().unwrap().to_string(),
+                                    );
+                                }
                                 if let Some(imp) =
                                     qattr(&fd.attrs).and_then(|a| a.kv.get("dyn_impl").cloned())
                                 {
@@ -281,6 +314,11 @@ impl Model {
                             syn::Fields::Unnamed(u) if u.unnamed.len() == 1 => {
                                 Some(u.unnamed[0].ty.clone())
                             }
+                            syn::Fields::Named(nf) => nf
+                                .named
+                                .iter()
+                                .find(|fd| qattr(&fd.attrs).is_some_and(|a| a.has("payload")))
+                                .map(|fd| fd.ty.clone()),
                             _ => None,
                         };
                         (v.ident.to_string(), payload)
@@ -404,7 +442,7 @@ impl Model {
             "bool" | "AtomicBool" => return Some("bool".into()),
             "()" => return Some("int".into()),
             "LimboError" => return Some("str".into()),
-            "Option" | "Result" => {
+            "Option" | "Result" | "IOResultOr" => {
                 let inner = generic_arg(t)
                     .map(|a| self.qty(a))
                     .unwrap_or(Some("int".into()))?;
@@ -436,7 +474,7 @@ impl Model {
         match n.as_str() {
             "bool" | "AtomicBool" => "false".into(),
             "LimboError" => "\"\"".into(),
-            "Option" | "Result" => {
+            "Option" | "Result" | "IOResultOr" => {
                 let inner = generic_arg(t)
                     .map(|a| self.default_q(a))
                     .unwrap_or("0".into());
@@ -471,6 +509,8 @@ struct VarPlace {
     idx: Vec<String>,
     /// Rust type of the place after indexing.
     ty: String,
+    /// Record fields below the indexed place.
+    path: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -717,11 +757,32 @@ impl<'a> Ex<'a> {
         for i in &vp.idx {
             cur = format!("mget({cur}, {i})");
         }
+        for f in &vp.path {
+            cur = format!("{cur}.{f}");
+        }
         cur
     }
 
     fn write_var(&mut self, p: &mut Path, vp: &VarPlace, v: String) {
         let v = self.hoist(v);
+        if !vp.path.is_empty() {
+            assert!(vp.idx.is_empty(), "field path below an index");
+            let cur =
+                p.st.get(&vp.name)
+                    .cloned()
+                    .unwrap_or_else(|| self.base(&vp.name));
+            let mut new = v;
+            for i in (0..vp.path.len()).rev() {
+                let mut at = cur.clone();
+                for f in &vp.path[..i] {
+                    at = format!("{at}.{f}");
+                }
+                new = format!("{at}.with(\"{}\", {new})", vp.path[i]);
+            }
+            let new = self.hoist(new);
+            p.st.insert(vp.name.clone(), new);
+            return;
+        }
         let new = if vp.idx.is_empty() {
             v
         } else {
@@ -760,13 +821,7 @@ impl<'a> Ex<'a> {
                 let es: Option<Vec<String>> = vs.iter().map(|v| self.to_q(v, None)).collect();
                 format!("({})", es?.join(", "))
             }
-            Val::Rec(_, fs) => {
-                let mut parts = vec![];
-                for (k, v) in fs {
-                    parts.push(format!("{k}: {}", self.to_q(v, None)?));
-                }
-                format!("{{ {} }}", parts.join(", "))
-            }
+            Val::Rec(t, _) => return self.to_q_typed(v, &t.clone()),
             Val::Variant(c, pl) => {
                 let pq = match pl {
                     Some(p) => Some(self.to_q(p, None)?),
@@ -785,6 +840,66 @@ impl<'a> Ex<'a> {
             }
             _ => return None,
         })
+    }
+
+    /// Quint text of `v`, a value of Rust type `ty` (as `rty` writes it). A std variant
+    /// without a payload gets the default value of its payload type.
+    fn to_q_typed(&mut self, v: &Val, ty: &str) -> Option<String> {
+        match v {
+            Val::Variant(c, pl) if matches!(c.as_str(), "Some" | "Ok" | "None" | "Err") => {
+                let inner = inner_ty(ty);
+                let d = match &inner {
+                    Some(i) => self.default_by_name(i),
+                    None => "0".into(),
+                };
+                Some(match c.as_str() {
+                    "Some" | "Ok" => {
+                        let pq = match (pl, &inner) {
+                            (Some(p), Some(i)) => self.to_q_typed(p, i)?,
+                            (Some(p), None) => self.to_q(p, None)?,
+                            (None, _) => d,
+                        };
+                        format!("{{ tag: \"{c}\", v: {pq} }}")
+                    }
+                    "None" => format!("{{ tag: \"None\", v: {d} }}"),
+                    _ => {
+                        let tag = match pl {
+                            Some(p) => self.to_q(p, None)?,
+                            None => "\"Err\"".into(),
+                        };
+                        format!("{{ tag: {tag}, v: {d} }}")
+                    }
+                })
+            }
+            Val::Rec(t, fs) => {
+                let ftys: Vec<(String, String)> = self
+                    .m
+                    .structs
+                    .get(t)
+                    .map(|sd| {
+                        sd.fields
+                            .iter()
+                            .map(|f| (f.name.clone(), rty(&f.ty)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut parts = vec![];
+                for (k, fv) in fs {
+                    let q = match ftys.iter().find(|(n, _)| n == k) {
+                        Some((_, ft)) => self.to_q_typed(fv, &ft.clone())?,
+                        None => self.to_q(fv, None)?,
+                    };
+                    parts.push(format!("{k}: {q}"));
+                }
+                Some(format!("{{ {} }}", parts.join(", ")))
+            }
+            _ => self.to_q(v, None),
+        }
+    }
+
+    fn default_by_name(&self, ty: &str) -> String {
+        let t: Type = syn::parse_str(ty).unwrap_or_else(|e| self.fail(format!("type {ty}: {e}")));
+        self.m.default_q(&t)
     }
 
     /// Quint text of `v`. A std variant without a payload borrows its default payload from
@@ -1407,6 +1522,7 @@ impl<'a> Ex<'a> {
                 let mut out = vec![];
                 for (p, o) in self.ev(p, &init.expr) {
                     let v = match o {
+                        Out::V(v) if is_guard(&init.expr) => v,
                         Out::V(v) => self.rv(&p, v),
                         o => {
                             out.push((p, o));
@@ -1463,6 +1579,10 @@ impl<'a> Ex<'a> {
     fn ev_macro(&mut self, p: Path, mac: &syn::Macro) -> Res {
         let name = mac.path.segments.last().unwrap().ident.to_string();
         match name.as_str() {
+            "panic" | "unreachable" => {
+                self.assert(&p, "false".into());
+                vec![]
+            }
             "turso_assert" => {
                 let cond = mac
                     .parse_body_with(|input: syn::parse::ParseStream| {
@@ -1826,14 +1946,64 @@ impl<'a> Ex<'a> {
                     Expr::Unary(u) if matches!(u.op, UnOp::Deref(_)) => (&*u.expr, None),
                     l => self.fail(format!("assignment to {}", quote::quote!(#l))),
                 };
-                for (p, r) in self.ev_all(p, &[base, &a.right]) {
-                    let vs = match r {
-                        Ok(vs) => vs,
-                        Err(o) => {
+                let mut pairs = vec![];
+                for (p, o) in self.ev(p, base) {
+                    let bv = match o {
+                        Out::V(v) => v,
+                        o => {
                             out.push((p, o));
                             continue;
                         }
                     };
+                    for (p, o) in self.ev(p, &a.right) {
+                        match o {
+                            Out::V(v) => {
+                                let v = self.rv(&p, v);
+                                pairs.push((p, vec![bv.clone(), v]));
+                            }
+                            o => out.push((p, o)),
+                        }
+                    }
+                }
+                for (p, vs) in pairs {
+                    let local = match (base, member) {
+                        (Expr::Path(bp), Some(Member::Named(fname))) => bp
+                            .path
+                            .get_ident()
+                            .filter(|_| matches!(vs[0], Val::Rec(..) | Val::Q(..)))
+                            .map(|i| (i.to_string(), fname.to_string())),
+                        _ => None,
+                    };
+                    if let Some((n, fname)) = local {
+                        let new = match &vs[0] {
+                            Val::Rec(t, fs) => Val::Rec(
+                                t.clone(),
+                                fs.iter()
+                                    .map(|(k, fv)| {
+                                        (
+                                            k.clone(),
+                                            if *k == fname {
+                                                vs[1].clone()
+                                            } else {
+                                                fv.clone()
+                                            },
+                                        )
+                                    })
+                                    .collect(),
+                            ),
+                            Val::Q(e, t) => {
+                                let v = self
+                                    .to_q(&vs[1], None)
+                                    .unwrap_or_else(|| self.fail("store of opaque value"));
+                                Val::Q(self.hoist(format!("{e}.with(\"{fname}\", {v})")), t.clone())
+                            }
+                            _ => unreachable!(),
+                        };
+                        let mut p = p;
+                        p.assign(&n, new);
+                        out.push((p, Out::V(Val::Unit)));
+                        continue;
+                    }
                     let place = match member {
                         Some(m) => self.field(vs[0].clone(), m),
                         None => vs[0].clone(),
@@ -1949,6 +2119,7 @@ impl<'a> Ex<'a> {
                         name: format!("{ty}_{name}"),
                         idx: vec![],
                         ty: tyname(&f.ty),
+                        path: vec![],
                     });
                 }
                 if let Some(imp) = f.qa.kv.get("dyn_impl") {
@@ -1979,12 +2150,53 @@ impl<'a> Ex<'a> {
                     _ => Val::Q(format!("{e}.{name}"), None),
                 }
             }
+            Val::Var(vp) if vp.idx.is_empty() && self.m.is_record(&vp.ty) => {
+                let sd = &self.m.structs[&vp.ty];
+                let f = sd
+                    .fields
+                    .iter()
+                    .find(|f| f.name == name)
+                    .unwrap_or_else(|| self.fail(format!("no field {}.{name}", vp.ty)));
+                if f.qa.has("skip") {
+                    return Val::Opaque;
+                }
+                let mut path = vp.path.clone();
+                path.push(name);
+                Val::Var(VarPlace {
+                    ty: tyname(&f.ty),
+                    path,
+                    ..vp
+                })
+            }
             v => self.fail(format!("field {name} of {v:?}")),
         }
     }
 
     fn ev_struct(&mut self, p: Path, s: &syn::ExprStruct) -> Res {
         let segs = self.path_segs(&s.path);
+        if segs.len() == 2
+            && self
+                .m
+                .enums
+                .get(&segs[0])
+                .is_some_and(|vs| vs.iter().any(|(vn, _)| *vn == segs[1]))
+        {
+            let ctor = format!("{}_{}", segs[0], segs[1]);
+            let pf = self.m.variant_payload.get(&ctor).cloned();
+            let fv = s
+                .fields
+                .iter()
+                .find(|fv| matches!(&fv.member, Member::Named(i) if Some(i.to_string()) == pf));
+            let Some(fv) = fv else {
+                return vec![(p, Out::V(Val::Variant(ctor, None)))];
+            };
+            return self.with_vals(p, &[&fv.expr], move |_, p, vs| {
+                vec![(
+                    p,
+                    Out::V(Val::Variant(ctor.clone(), Some(Box::new(vs[0].clone())))),
+                )]
+            });
+        }
         let ty = segs.last().unwrap().clone();
         let Some(sd) = self.m.structs.get(&ty) else {
             self.fail(format!("struct literal of {ty}"))
@@ -2058,6 +2270,33 @@ impl<'a> Ex<'a> {
                 })
             }
             "drop" => return vec![(p, Out::V(Val::Unit))],
+            "IOResult::Done" => return self.ev(p, args[0]),
+            "std::mem::replace" | "mem::replace" => {
+                let Expr::Reference(r) = args[0] else {
+                    self.fail("mem::replace of a non-reference")
+                };
+                let place = &*r.expr;
+                let val = args[1];
+                let asg: Expr = syn::parse_quote!(#place = #val);
+                let mut out = vec![];
+                for (p, o) in self.ev(p, place) {
+                    let old = match o {
+                        Out::V(v) => self.rv(&p, v),
+                        o => {
+                            out.push((p, o));
+                            continue;
+                        }
+                    };
+                    for (p, o) in self.ev(p, &asg) {
+                        let o = match o {
+                            Out::V(_) => Out::V(old.clone()),
+                            o => o,
+                        };
+                        out.push((p, o));
+                    }
+                }
+                return out;
+            }
             _ => {}
         }
         let is_variant = segs.len() == 2
@@ -2460,7 +2699,10 @@ impl<'a> Ex<'a> {
             .iter()
             .find(|f| f.name == fname)
             .unwrap_or_else(|| self.fail(format!("no field for var {}", vp.name)));
-        format!("Option<{}>", tyname(generic_arg(unwrap_ty(&fd.ty)).unwrap()))
+        format!(
+            "Option<{}>",
+            tyname(generic_arg(unwrap_ty(&fd.ty)).unwrap())
+        )
     }
 
     /// Run the `#[quint(drop)]` fn of the value's type when the value is dropped. An
@@ -2504,11 +2746,12 @@ impl<'a> Ex<'a> {
                 let pl = pl.as_deref().cloned().unwrap_or(Val::Unit);
                 vec![(p, pl, c == ctor)]
             }
-            Val::Q(e, _) => {
+            Val::Q(e, qt) => {
                 let (cond, pl) = match ctor {
-                    "Some" | "Ok" | "None" => {
-                        (format!("({e}.tag == \"{ctor}\")"), q(format!("{e}.v")))
-                    }
+                    "Some" | "Ok" | "None" => (
+                        format!("({e}.tag == \"{ctor}\")"),
+                        Val::Q(format!("{e}.v"), qt.as_deref().and_then(inner_ty)),
+                    ),
                     "Err" => (format!("({e}.tag != \"Ok\")"), q(format!("{e}.tag"))),
                     _ => {
                         let (en, vn) = self
@@ -2522,7 +2765,7 @@ impl<'a> Ex<'a> {
                             })
                             .unwrap_or_else(|| self.fail(format!("unknown constructor {ctor}")));
                         let pl = match &vn.1 {
-                            Some(t) => Val::Q(format!("{en}_{}_0({e})", vn.0), Some(tyname(t))),
+                            Some(t) => Val::Q(format!("{en}_{}_0({e})", vn.0), Some(rty(t))),
                             None => Val::Unit,
                         };
                         (format!("{en}_is_{}({e})", vn.0), pl)
@@ -2630,8 +2873,18 @@ impl<'a> Ex<'a> {
             }
             Pat::Struct(ps) => {
                 let ctor = self.pat_ctor(&ps.path);
+                let pf = self.m.variant_payload.get(&ctor).cloned();
+                let is_pf = |m: &Member| matches!(m, Member::Named(i) if Some(i.to_string()) == pf);
+                let sub = ps
+                    .fields
+                    .iter()
+                    .find(|fp| is_pf(&fp.member))
+                    .map(|fp| (*fp.pat).clone());
                 let mut binds = vec![];
                 for fp in &ps.fields {
+                    if is_pf(&fp.member) {
+                        continue;
+                    }
                     if let (Member::Named(fname), Pat::Ident(pi)) = (&fp.member, &*fp.pat) {
                         let fv = match self.m.variant_dyn.get(&format!("{ctor}.{fname}")) {
                             Some(imp) => Val::Obj(imp.clone()),
@@ -2640,7 +2893,7 @@ impl<'a> Ex<'a> {
                         binds.push((pi.ident.to_string(), fv));
                     }
                 }
-                self.pmatch_ctor(p, v, &ctor, None)
+                self.pmatch_ctor(p, v, &ctor, sub.as_ref())
                     .into_iter()
                     .map(|(p, m)| (p, m.map(|bs| [bs, binds.clone()].concat())))
                     .collect()
@@ -2963,10 +3216,25 @@ fn gen_action(
     }
     p.locals = vec![scope];
     let res = ex.ev_block(p, &f.block);
+    let ret_rty = match &f.sig.output {
+        syn::ReturnType::Type(_, t) => Some(rty(t)),
+        _ => None,
+    };
     let res: Res = res
         .into_iter()
         .map(|(p, o)| match o {
-            Out::V(v) | Out::Ret(v) => (p, Out::V(v)),
+            Out::V(v) | Out::Ret(v) => {
+                // A None in the return value needs the default value of its payload type,
+                // for example the default record of Option<CheckpointResult>.
+                let v = match (&v, &ret_rty) {
+                    (Val::Variant(..), Some(t)) if qa.has("ret") => match ex.to_q_typed(&v, t) {
+                        Some(e) => Val::Q(e, Some(t.clone())),
+                        None => v,
+                    },
+                    _ => v,
+                };
+                (p, Out::V(v))
+            }
             _ => panic!("{aname}: break outside of loop"),
         })
         .collect();
@@ -3277,6 +3545,31 @@ fn main() {
         let _ = writeln!(out, "    {rn}' = {rn},");
     }
     let _ = writeln!(out, "  }}\n");
+    // One setter per per-connection variable, for the environment actions that model code
+    // which is not extracted. Each setter keeps all other variables unchanged.
+    for (vn, vi) in &vars {
+        if !vi.per_conn {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "  action WalGen_set_{}(c: str, x: {}): bool = all {{",
+            vn.split_once('_').map_or(vn.as_str(), |(_, f)| f),
+            vi.qty
+        );
+        let _ = writeln!(out, "    WalGen_ok' = WalGen_ok,");
+        for wn in vars.keys() {
+            if wn == vn {
+                let _ = writeln!(out, "    {wn}' = {wn}.set(c, x),");
+            } else {
+                let _ = writeln!(out, "    {wn}' = {wn},");
+            }
+        }
+        for (rn, ..) in &ret_vars {
+            let _ = writeln!(out, "    {rn}' = {rn},");
+        }
+        let _ = writeln!(out, "  }}\n");
+    }
     for (an, a) in actions {
         let mut keep = vec![];
         for (rn, ..) in &ret_vars {
