@@ -1,7 +1,6 @@
 // Hand-written properties of the WAL model (wal_gen.qnt + wal_env.qnt).
 // Run: quint run model/wal_props.qnt --main=wal_props --init=init --step=step --invariant=All --max-steps=30
 module wal_props {
-  import wal_prelude.* from "./wal_prelude"
   import wal_gen.* from "./wal_gen"
   import wal_env.* from "./wal_env"
 

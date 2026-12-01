@@ -2,7 +2,6 @@
 // the generated actions in code order, and crash plus recovery. Each driver step cites the
 // Rust code that it follows. The generated actions hold all WalFile/shared-WAL logic.
 module wal_env {
-  import wal_prelude.* from "./wal_prelude"
   import wal_gen.* from "./wal_gen"
 
   pure val PAGES = Set(1, 2)
@@ -305,11 +304,9 @@ module wal_env {
       WalSharedMetadata_max_frame' = lc,
       WalSharedMetadata_nbackfills' = 0,
       WalSharedMetadata_transaction_count' = 0,
-      WalSharedRuntime_checkpoint_lock' = LOCK_FREE,
-      WalSharedRuntime_read_locks' = Map(0 -> LOCK_FREE, 1 -> LOCK_FREE,
-        2 -> LOCK_FREE.with("value", 4294967295), 3 -> LOCK_FREE.with("value", 4294967295),
-        4 -> LOCK_FREE.with("value", 4294967295)),
-      WalSharedRuntime_write_lock' = LOCK_FREE,
+      WalSharedRuntime_checkpoint_lock' = 0,
+      WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks_INIT,
+      WalSharedRuntime_write_lock' = 0,
       InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
       WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
       WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,

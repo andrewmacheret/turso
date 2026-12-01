@@ -287,6 +287,7 @@ impl WalConnectionState {
 /// - Release semantics on unlock ensure all writes made while holding the
 ///   lock are visible to the next acquirer
 /// - The embedded value can be atomically read without holding any lock
+#[quint(newtype)]
 pub struct TursoRwLock(AtomicU64);
 
 pub const READMARK_NOT_USED: u32 = 0xffffffff;
@@ -316,16 +317,19 @@ impl TursoRwLock {
         Self(AtomicU64::new(0))
     }
 
+    #[quint(inline)]
     const fn has_writer(val: u64) -> bool {
         val & Self::WRITER != 0
     }
 
+    #[quint(inline)]
     const fn has_readers(val: u64) -> bool {
         val & Self::READER_COUNT_MASK != 0
     }
 
     #[inline]
     /// Try to acquire a shared read lock.
+    #[quint(inline)]
     pub fn read(&self) -> bool {
         let mut count = 0;
         // Bounded loop to avoid infinite loops
@@ -357,6 +361,7 @@ impl TursoRwLock {
 
     /// Try to take an exclusive lock. Succeeds if no readers and no writer.
     #[inline]
+    #[quint(inline)]
     pub fn write(&self) -> bool {
         let cur = self.0.load(Ordering::Acquire);
         // exclusive lock, so require no readers and no writer
@@ -370,6 +375,7 @@ impl TursoRwLock {
     }
 
     #[inline]
+    #[quint(inline)]
     pub fn is_write_locked(&self) -> bool {
         Self::has_writer(self.0.load(Ordering::Acquire))
     }
@@ -378,6 +384,7 @@ impl TursoRwLock {
     /// only possible if there is exactly single reader at the moment
     /// return true if lock was upgraded succesfully - and false otherwise
     #[inline]
+    #[quint(inline)]
     pub fn upgrade(&self) -> bool {
         let cur = self.0.load(Ordering::Acquire);
         // Check for single reader: exactly one reader, any value
@@ -394,6 +401,7 @@ impl TursoRwLock {
     /// downgrade write lock to the read lock
     /// MUST be called for a lock acquired by the writer
     #[inline]
+    #[quint(inline)]
     pub fn downgrade(&self) {
         let cur = self.0.load(Ordering::Acquire);
         turso_debug_assert!(Self::has_writer(cur));
@@ -419,6 +427,7 @@ impl TursoRwLock {
     /// Unlock whatever lock is currently held.
     /// For write lock: clear writer bit
     /// For read lock: decrement reader count
+    #[quint(inline)]
     pub fn unlock(&self) {
         let cur = self.0.load(Ordering::Acquire);
         if (cur & Self::WRITER) != 0 {
@@ -437,6 +446,7 @@ impl TursoRwLock {
 
     #[inline]
     /// Read the embedded 32-bit value atomically regardless of slot occupancy.
+    #[quint(inline)]
     pub fn get_value(&self) -> u32 {
         (self.0.load(Ordering::Acquire) >> Self::VALUE_SHIFT) as u32
     }
@@ -445,6 +455,7 @@ impl TursoRwLock {
     /// The embedded read-mark value, but only if a reader currently holds this slot
     /// (otherwise the value is stale from a past holder). Lock-free single-load; used to
     /// find the minimum frame any active reader is pinned at without mutating the slot.
+    #[quint(inline)]
     pub fn held_value(&self) -> Option<u32> {
         let cur = self.0.load(Ordering::Acquire);
         if Self::has_readers(cur) {
@@ -456,6 +467,7 @@ impl TursoRwLock {
 
     #[inline]
     /// Set the embedded value while holding the write lock.
+    #[quint(inline)]
     pub fn set_value_exclusive(&self, v: u32) {
         // Must be called only while WRITER bit is set
         let cur = self.0.load(Ordering::Acquire);
@@ -3059,7 +3071,10 @@ pub struct WalSharedRuntime {
     /// from a partially checkpointed db file.
     /// Slots 1‑4 carry a frame‑number in value and may be shared by many readers. Slot 1 is the
     /// default read lock and is to contain the max_frame in WAL.
-    #[quint(var, init = "[0, 0, READMARK_NOT_USED, READMARK_NOT_USED, READMARK_NOT_USED]")]
+    #[quint(
+        var,
+        init = "[0, 0, (READMARK_NOT_USED as u64) << 32, (READMARK_NOT_USED as u64) << 32, (READMARK_NOT_USED as u64) << 32]"
+    )]
     pub read_locks: [TursoRwLock; 5],
     /// Lock used by in-place VACUUM to keep new read/write transactions out
     /// while VACUUM is in progress.

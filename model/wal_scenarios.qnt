@@ -1,7 +1,6 @@
 // Directed steps for wal_props. Each step allows a subset of the actions in wal_env.step,
 // so that random simulation reaches deep scenarios. They add no behavior.
 module wal_scenarios {
-  import wal_prelude.* from "./wal_prelude"
   import wal_gen.* from "./wal_gen"
   import wal_env.* from "./wal_env"
   import wal_props.* from "./wal_props"
