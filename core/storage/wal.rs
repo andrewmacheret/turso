@@ -5118,6 +5118,7 @@ impl WalFile {
 
     /// The last frame of the current WAL that a checkpoint may copy, or `None` when there is
     /// no cap. The caller holds the checkpoint lock, so the WAL header cannot change meanwhile.
+    #[quint(opaque)]
     fn checkpoint_frame_cap(&self) -> Option<u64> {
         let cap = self.with_shared(|shared| *shared.runtime.checkpoint_frame_cap.lock())?;
         let header = self.coordination.wal_header();

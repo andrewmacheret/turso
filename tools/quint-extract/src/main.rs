@@ -3062,6 +3062,14 @@ impl<'a> Ex<'a> {
         if let Val::Q(e, ty) = &recv {
             let ty = ty.clone();
             let a = vs.first().and_then(|x| self.q_text(x, None));
+            // The model cannot hold an opaque value in a state variable. For an unsigned
+            // `min` with an opaque bound, the model takes the two extreme bounds: a bound
+            // that is not smaller than the receiver, and the bound 0. Bounds between them
+            // are not in the model.
+            if m == "min" && matches!(vs.first(), Some(Val::Opaque)) {
+                let nd = self.nondet();
+                return v(Val::Q(format!("(if ({nd}) {e} else 0)"), ty));
+            }
             let r = match m {
                 "min" => Val::Q(format!("min({e}, {})", a.unwrap()), ty),
                 "max" => Val::Q(format!("max({e}, {})", a.unwrap()), ty),
@@ -4082,7 +4090,11 @@ fn main() {
     );
     let _ = writeln!(
         out,
-        "  pure def min(a: int, b: int): int = if (a < b) a else b\n"
+        "  pure def min(a: int, b: int): int = if (a < b) a else b"
+    );
+    let _ = writeln!(
+        out,
+        "  pure def max(a: int, b: int): int = if (a > b) a else b\n"
     );
     let cs: Vec<String> = (0..conns).map(|i| format!("\"c{i}\"")).collect();
     let _ = writeln!(out, "  pure val CONNS = Set({})\n", cs.join(", "));
