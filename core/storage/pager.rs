@@ -1244,12 +1244,14 @@ enum CommitState {
         #[quint(payload)]
         page_count: usize,
     },
-    /// Collect pages (now all available) and prepare WAL frames. `page_count` is the
-    /// number of dirty pages that ScanAndIssueReads found.
+    /// Collect pages (now all available) and prepare WAL frames, one batch of at most
+    /// IOV_MAX pages for each step. `page_count` is the number of dirty pages that
+    /// ScanAndIssueReads found, and `cursor` is the number of pages already prepared.
     PrepareFrames {
         db_size: u32,
         #[quint(payload)]
         page_count: usize,
+        cursor: usize,
     },
     /// All frames prepared, writes are in flight
     WaitWrites,
@@ -1370,8 +1372,6 @@ struct CommitInfo {
     collected_pages: Vec<PageRef>,
     #[quint(skip)]
     page_sources: Vec<PageSource>,
-    #[quint(skip)]
-    page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
 }
 
@@ -1393,7 +1393,6 @@ impl CommitInfo {
         self.pending_sync = None;
         self.collected_pages.clear();
         self.page_sources.clear();
-        self.page_source_cursor = 0;
     }
 
     /// Clear and reserve space for n pages in each vector.
@@ -2076,7 +2075,6 @@ impl Pager {
                 collected_pages: Vec::new(),
                 prepared_frames: Vec::new(),
                 page_sources: Vec::new(),
-                page_source_cursor: 0,
             }),
             syncing: Arc::new(AtomicBool::new(false)),
             checkpoint_state: RwLock::new(PagerCheckpointState::default()),
@@ -3349,6 +3347,7 @@ impl Pager {
     }
 
     /// Get the current page size, panicking if not set.
+    #[quint(opaque)]
     pub fn get_page_size_unchecked(&self) -> PageSize {
         let page_size = self.get_page_size();
         turso_assert!(
@@ -4765,7 +4764,8 @@ impl Pager {
                 CommitState::PrepareFrames {
                     db_size,
                     page_count,
-                } => self.commit_phase_prepare_frames(wal, db_size, page_count),
+                    cursor,
+                } => self.commit_phase_prepare_frames(wal, db_size, page_count, cursor),
                 CommitState::WaitWrites => self.commit_phase_wait_writes(),
                 // To protect against partial writes, we MUST ensure that all write Completions
                 // finish before submitting the fsync. It is possible that a partial write will
@@ -4775,7 +4775,7 @@ impl Pager {
                 // to ensure durability in the case of partial writes is to ensure the pwritev
                 // completes before the fsync is submitted.
                 CommitState::WaitSync => {
-                    self.commit_phase_wait_sync(wal, sync_mode, data_sync_retry)
+                    self.commit_phase_wait_sync(wal, sync_mode == SyncMode::Full, data_sync_retry)
                 }
                 CommitState::WalCommitDone => self.commit_phase_wal_commit_done(
                     wal,
@@ -4870,6 +4870,7 @@ impl Pager {
         self.commit_info.write().state = CommitState::PrepareFrames {
             db_size,
             page_count,
+            cursor: 0,
         };
         Ok(IOResult::Done(None))
     }
@@ -4925,6 +4926,7 @@ impl Pager {
         self.commit_info.write().state = CommitState::PrepareFrames {
             db_size,
             page_count,
+            cursor: 0,
         };
         Ok(IOResult::Done(None))
     }
@@ -4947,43 +4949,75 @@ impl Pager {
         Ok(None)
     }
 
-    /// One step of commit_wal_inner in CommitState::PrepareFrames.
+    /// One step of commit_wal_inner in CommitState::PrepareFrames. It prepares the frames
+    /// of one batch, and submits the writes of all frames after the last batch.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CommitState::PrepareFrames { db_size, page_count, cursor } = self.commit_info.read().state",
+        args(wal = "self.wal", db_size = "0", page_count = "0", cursor = "0")
+    )]
     fn commit_phase_prepare_frames(
         &self,
         wal: &Arc<dyn Wal>,
         db_size: u32,
         page_count: usize,
+        cursor: usize,
     ) -> IOResultOr<Option<()>> {
+        turso_assert!(
+            cursor < page_count,
+            "PrepareFrames needs a page that is not prepared"
+        );
         let page_sz = self.get_page_size_unchecked();
-        let mut commit_info = self.commit_info.write();
-        let mut cache = self.page_cache.write();
-
-        // One batch of at most IOV_MAX pages per iteration.
-        while commit_info.page_source_cursor < page_count {
-            let cursor = commit_info.page_source_cursor;
-            let batch_len = (page_count - cursor).min(IOV_MAX);
-            self.collect_commit_pages(&mut commit_info, &mut cache, cursor, batch_len)?;
-            commit_info.page_source_cursor = cursor + batch_len;
-            let is_last = cursor + batch_len == page_count;
-            self.prepare_collected_frames(
-                &mut commit_info,
-                wal,
-                page_sz,
+        let batch_len = (page_count - cursor).min(IOV_MAX);
+        let pages = self.collect_commit_pages(cursor, batch_len)?;
+        let is_last = cursor + batch_len == page_count;
+        let commit_flag = if is_last { Some(db_size) } else { None };
+        // Chain from previous batch if any
+        let prepared = wal.prepare_frames(
+            &pages,
+            batch_len,
+            page_sz,
+            commit_flag,
+            self.commit_info.read().prepared_frames.last(),
+        )?;
+        self.commit_info.write().prepared_frames.push(prepared);
+        if !is_last {
+            self.commit_info.write().state = CommitState::PrepareFrames {
                 db_size,
-                is_last,
-                batch_len,
-            )?;
+                page_count,
+                cursor: cursor + batch_len,
+            };
+            return Ok(IOResult::Done(None));
         }
-        drop(cache);
-        if commit_info.prepared_frames.is_empty() {
-            turso_assert!(
-                self.dirty_pages.read().is_empty(),
-                "dirty pages must be empty if no frames prepared"
-            );
-            return Ok(IOResult::Done(Some(())));
-        }
-        // Submit all WAL writes
-        let wal_file = wal.wal_file()?;
+        let last_frame = self
+            .commit_info
+            .read()
+            .prepared_frames
+            .last()
+            .expect("the last batch was just prepared")
+            .final_max_frame;
+        self.submit_commit_frames(wal, last_frame, &self.dirty_pages.read())?;
+        self.commit_info.write().state = CommitState::WaitWrites;
+        Ok(IOResult::Done(None))
+    }
+
+    /// Submits the writes of all prepared frames. In the model the write covers the frames
+    /// up to `_last_frame`, one frame for each page of `_pages`.
+    #[quint(
+        io = "append",
+        io_file = "wal",
+        io_arg = "_last_frame",
+        io_pages = "_pages"
+    )]
+    fn submit_commit_frames(
+        &self,
+        log: &Arc<dyn Wal>,
+        _last_frame: u64,
+        _pages: &RoaringBitmap,
+    ) -> Result<()> {
+        let mut commit_info = self.commit_info.write();
+        let wal_file = log.wal_file()?;
         let mut batch = WriteBatch::new(wal_file);
         for prepared in &commit_info.prepared_frames {
             batch.writev(prepared.offset, &prepared.bufs);
@@ -4992,91 +5026,131 @@ impl Pager {
         batch.submit(Some(&mut group))?;
         commit_info.group = Some(group);
         commit_info.completion_group = None;
-        commit_info.state = CommitState::WaitWrites;
-        Ok(IOResult::Done(None))
+        Ok(())
     }
 
     /// One step of commit_wal_inner in CommitState::WaitWrites.
+    #[quint(
+        action,
+        io_ready,
+        guard = "matches!(self.commit_info.read().state, CommitState::WaitWrites)"
+    )]
     fn commit_phase_wait_writes(&self) -> IOResultOr<Option<()>> {
+        if let Some(c) = self.wait_commit_writes()? {
+            io_yield_one!(c);
+        }
+        // All writes complete; WaitSync submits the WAL fsync if
+        // one is owed.
+        self.commit_info.write().state = CommitState::WaitSync;
+        Ok(IOResult::Done(None))
+    }
+
+    /// Waits for the frame writes that PrepareFrames submitted. It returns the completion to
+    /// wait for, or None when all writes finished without an error.
+    #[quint(io = "append", io_file = "wal", io_poll)]
+    fn wait_commit_writes(&self) -> Result<Option<Completion>> {
         let writes = self.commit_completion();
         if !writes.finished() {
-            io_yield_one!(writes);
+            return Ok(Some(writes));
         }
         let mut commit_info = self.commit_info.write();
+        commit_info.completion_group = None;
         if !writes.succeeded() {
-            commit_info.completion_group = None;
             commit_info.prepared_frames.clear();
             return Err(LimboError::CompletionError(CompletionError::IOError(
                 std::io::ErrorKind::Other,
                 "write",
-            ))
-            .into());
+            )));
         }
-        commit_info.completion_group = None;
-        // All writes complete; WaitSync submits the WAL fsync if
-        // one is owed.
-        commit_info.state = CommitState::WaitSync;
-        Ok(IOResult::Done(None))
+        Ok(None)
     }
 
     /// One step of commit_wal_inner in CommitState::WaitSync.
+    #[quint(
+        action,
+        io_ready,
+        guard = "matches!(self.commit_info.read().state, CommitState::WaitSync)",
+        args(wal = "self.wal", full_sync = "true", data_sync_retry = "true")
+    )]
     fn commit_phase_wait_sync(
         &self,
         wal: &Arc<dyn Wal>,
-        sync_mode: SyncMode,
+        full_sync: bool,
         data_sync_retry: bool,
     ) -> IOResultOr<Option<()>> {
+        let need_fsync =
+            full_sync && (!self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty());
         // A pending fsync means a previous entry into this state
         // already submitted it; wait on it instead of submitting
         // a second one.
-        let pending = self.commit_info.read().pending_sync.clone();
-        let need_fsync = !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
-        let sync_c = match pending {
-            Some(c) => Some(c),
-            None if sync_mode == SyncMode::Full && need_fsync => {
-                let sync_c = wal.sync(self.get_sync_type())?;
-                self.commit_info.write().pending_sync = Some(sync_c.clone());
-                Some(sync_c)
+        if need_fsync || self.commit_sync_pending() {
+            if let Some(c) = self.sync_commit_wal(wal, data_sync_retry)? {
+                io_yield_one!(c);
             }
-            None => None,
-        };
-        if let Some(sync_c) = sync_c {
-            // Wait for fsync to complete
-            if !sync_c.finished() {
-                io_yield_one!(sync_c);
-            }
-            // Check for fsync error as we might need to panic on data_sync_retry=off
-            let mut commit_info = self.commit_info.write();
-            if !sync_c.succeeded() {
-                commit_info.pending_sync = None;
-                commit_info.prepared_frames.clear();
-
-                if !data_sync_retry {
-                    panic!(
-                        "fsync error (data_sync_retry=off): {:?}",
-                        sync_c.get_error()
-                    );
-                }
-                return Err(LimboError::CompletionError(CompletionError::IOError(
-                    std::io::ErrorKind::Other,
-                    "sync",
-                ))
-                .into());
-            }
-            commit_info.pending_sync = None;
         }
-        let mut commit_info = self.commit_info.write();
-        if commit_info.prepared_frames.is_empty() {
+        if self.commit_info.read().prepared_frames.is_empty() {
             // Nothing to publish: the frames this fsync covered
             // published themselves via finish_append_frames_commit()
             // when they were appended.
             return Ok(IOResult::Done(Some(())));
         }
-        commit_info.state = CommitState::WalCommitDone;
+        self.commit_info.write().state = CommitState::WalCommitDone;
         Ok(IOResult::Done(None))
     }
 
+    /// Whether WaitSync has submitted an fsync that it has not waited for yet.
+    #[quint(opaque)]
+    fn commit_sync_pending(&self) -> bool {
+        self.commit_info.read().pending_sync.is_some()
+    }
+
+    /// Submits the WAL fsync of the commit, or waits for the one that is in flight. It
+    /// returns the completion to wait for, or None when the fsync finished without an error.
+    /// It panics on an fsync error when `data_sync_retry` is off.
+    #[quint(io = "sync", io_file = "wal", io_poll)]
+    fn sync_commit_wal(
+        &self,
+        log: &Arc<dyn Wal>,
+        data_sync_retry: bool,
+    ) -> Result<Option<Completion>> {
+        let pending = self.commit_info.read().pending_sync.clone();
+        let sync_c = match pending {
+            Some(c) => c,
+            None => {
+                let sync_c = log.sync(self.get_sync_type())?;
+                self.commit_info.write().pending_sync = Some(sync_c.clone());
+                sync_c
+            }
+        };
+        if !sync_c.finished() {
+            return Ok(Some(sync_c));
+        }
+        // Check for fsync error as we might need to panic on data_sync_retry=off
+        let mut commit_info = self.commit_info.write();
+        commit_info.pending_sync = None;
+        if !sync_c.succeeded() {
+            commit_info.prepared_frames.clear();
+            if !data_sync_retry {
+                panic!(
+                    "fsync error (data_sync_retry=off): {:?}",
+                    sync_c.get_error()
+                );
+            }
+            return Err(LimboError::CompletionError(CompletionError::IOError(
+                std::io::ErrorKind::Other,
+                "sync",
+            )));
+        }
+        Ok(None)
+    }
+
     /// One step of commit_wal_inner in CommitState::WalCommitDone.
+    #[quint(
+        action,
+        io_ready,
+        guard = "matches!(self.commit_info.read().state, CommitState::WalCommitDone)",
+        args(wal = "self.wal", checkpoint_threshold = "0")
+    )]
     fn commit_phase_wal_commit_done(
         &self,
         wal: &Arc<dyn Wal>,
@@ -5084,30 +5158,38 @@ impl Pager {
         checkpoint_threshold: u32,
     ) -> IOResultOr<Option<()>> {
         // all I/O complete, NOW it's safe to advance WAL state
-        let mut commit_info = self.commit_info.write();
-        wal.commit_prepared_frames(&commit_info.prepared_frames);
-        wal.finalize_committed_pages(&commit_info.prepared_frames);
+        {
+            let commit_info = self.commit_info.read();
+            wal.commit_prepared_frames(&commit_info.prepared_frames);
+            wal.finalize_committed_pages(&commit_info.prepared_frames);
+        }
         wal.finish_append_frames_commit()?;
         self.dirty_pages.write().clear();
-        commit_info.prepared_frames.clear();
-
-        let need_checkpoint = allowed_auto_actions.contains(WalAutoActions::Checkpoint)
-            && wal.should_checkpoint(checkpoint_threshold);
-        if need_checkpoint {
-            commit_info.state = CommitState::AutoCheckpoint;
+        self.commit_info.write().prepared_frames.clear();
+        if self.auto_checkpoint_due(wal, allowed_auto_actions, checkpoint_threshold) {
+            self.commit_info.write().state = CommitState::AutoCheckpoint;
         }
         Ok(IOResult::Done(Some(())))
     }
 
-    /// Pushes the pages of the page sources `start..start + len` to `collected_pages`.
+    /// Whether the commit must run an automatic checkpoint.
     #[quint(opaque)]
-    fn collect_commit_pages(
+    fn auto_checkpoint_due(
         &self,
-        commit_info: &mut CommitInfo,
-        cache: &mut PageCache,
-        start: usize,
-        len: usize,
-    ) -> Result<()> {
+        wal: &Arc<dyn Wal>,
+        allowed_auto_actions: WalAutoActions,
+        checkpoint_threshold: u32,
+    ) -> bool {
+        allowed_auto_actions.contains(WalAutoActions::Checkpoint)
+            && wal.should_checkpoint(checkpoint_threshold)
+    }
+
+    /// Returns the pages of the page sources `start..start + len`, each marked as write
+    /// pending.
+    #[quint(opaque)]
+    fn collect_commit_pages(&self, start: usize, len: usize) -> Result<Vec<PageRef>> {
+        let mut commit_info = self.commit_info.write();
+        let mut cache = self.page_cache.write();
         for cursor in start..start + len {
             // Linear consumption, no lookup required
             let page = match &commit_info.page_sources[cursor] {
@@ -5137,34 +5219,11 @@ impl Pager {
             );
             commit_info.collected_pages.push(page);
         }
-        Ok(())
-    }
-
-    /// Prepare collected pages as WAL frames without submitting I/O. `frame_count` is the
-    /// number of collected pages.
-    fn prepare_collected_frames(
-        &self,
-        commit_info: &mut CommitInfo,
-        wal: &Arc<dyn Wal>,
-        page_sz: PageSize,
-        db_size: u32,
-        is_commit_frame: bool,
-        frame_count: usize,
-    ) -> Result<()> {
         let pages = std::mem::take(&mut commit_info.collected_pages);
-        if pages.is_empty() {
-            return Ok(());
-        }
-        let commit_flag = if is_commit_frame { Some(db_size) } else { None };
         for page in &pages {
             page.set_write_pending();
         }
-        // Chain from previous batch if any
-        let prev = commit_info.prepared_frames.last();
-        let prepared = wal.prepare_frames(&pages, frame_count, page_sz, commit_flag, prev)?;
-        tracing::debug!("prepare_collected_frames: offset={}", prepared.offset);
-        commit_info.prepared_frames.push(prepared);
-        Ok(())
+        Ok(pages)
     }
 
     /// The completion for the reads or writes of the current commit step.

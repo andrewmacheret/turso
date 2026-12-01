@@ -4076,7 +4076,11 @@ fn main() {
     }
     let _ = writeln!(
         out,
-        "  pure def satsub(a: int, b: int): int = if (a > b) a - b else 0\n"
+        "  pure def satsub(a: int, b: int): int = if (a > b) a - b else 0"
+    );
+    let _ = writeln!(
+        out,
+        "  pure def min(a: int, b: int): int = if (a < b) a else b\n"
     );
     let cs: Vec<String> = (0..conns).map(|i| format!("\"c{i}\"")).collect();
     let _ = writeln!(out, "  pure val CONNS = Set({})\n", cs.join(", "));

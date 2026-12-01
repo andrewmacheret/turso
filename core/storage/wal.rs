@@ -268,6 +268,7 @@ impl WalConnectionState {
     }
 
     /// Replace just the shared snapshot while preserving the current read guard.
+    #[quint(inline)]
     const fn with_snapshot(self, snapshot: WalSnapshot) -> Self {
         Self {
             snapshot,
@@ -1089,6 +1090,7 @@ impl WalCoordination for InProcessWalCoordination {
         list
     }
 
+    #[quint(opaque)]
     fn checkpoint_epoch(&self) -> u32 {
         self.shared.read().runtime.epoch.load(Ordering::Acquire)
     }
@@ -1369,6 +1371,7 @@ impl WalCoordination for InProcessWalCoordination {
         })
     }
 
+    #[quint(inline)]
     fn wal_header(&self) -> WalHeader {
         *self.shared.read().metadata.wal_header.lock()
     }
@@ -1385,6 +1388,7 @@ impl WalCoordination for InProcessWalCoordination {
         })
     }
 
+    #[quint(inline)]
     fn wal_is_initialized(&self) -> bool {
         self.shared
             .read()
@@ -4420,6 +4424,7 @@ impl Wal for WalFile {
         self.syncing.load(Ordering::Acquire)
     }
 
+    #[quint(opaque)]
     fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }
