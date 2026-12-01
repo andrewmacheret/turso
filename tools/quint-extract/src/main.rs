@@ -155,6 +155,7 @@ fn tyname(t: &Type) -> String {
             }
             name
         }
+        Type::Slice(_) => "Vec".into(),
         _ => "?".into(),
     }
 }
@@ -187,7 +188,7 @@ fn is_guard(e: &Expr) -> bool {
 fn rty(t: &Type) -> String {
     let t = unwrap_ty(t);
     let n = tyname(t);
-    if matches!(n.as_str(), "Option" | "Result" | "IOResultOr") {
+    if matches!(n.as_str(), "Option" | "Result" | "IOResultOr" | "Vec") {
         if let Some(a) = generic_arg(t) {
             return format!("{n}<{}>", rty(a));
         }
@@ -199,7 +200,7 @@ fn rty(t: &Type) -> String {
 /// payload of a field place has a type too.
 fn fty(t: &Type) -> String {
     let n = tyname(t);
-    if n == "Option" {
+    if n == "Option" || n == "Vec" {
         rty(t)
     } else {
         n
@@ -227,6 +228,9 @@ fn inner_ty(t: &str) -> Option<String> {
 }
 
 fn generic_arg(t: &Type) -> Option<&Type> {
+    if let Type::Slice(s) = t {
+        return Some(&s.elem);
+    }
     if let Type::Path(p) = t {
         if let syn::PathArguments::AngleBracketed(a) = &p.path.segments.last()?.arguments {
             if let Some(syn::GenericArgument::Type(inner)) = a.args.first() {
@@ -249,6 +253,12 @@ fn array_len(t: &Type) -> Option<usize> {
         Type::Reference(r) => array_len(&r.elem),
         _ => None,
     }
+}
+
+/// The element type of a list type `Vec<T>`. The model holds a Vec of records as a Quint
+/// `List[T]`.
+fn list_elem(n: &str) -> Option<String> {
+    n.strip_prefix("Vec<")?.strip_suffix('>').map(String::from)
 }
 
 /// A set of integers, such as a set of page ids. The model holds it as a Quint `Set[int]`.
@@ -472,6 +482,14 @@ impl Model {
             "()" => return Some("int".into()),
             "LimboError" => return Some("str".into()),
             n if is_set_ty(n) => return Some("Set[int]".into()),
+            "Vec" => {
+                let e = generic_arg(t)?;
+                return if self.is_record(&tyname(e)) {
+                    Some(format!("List[{}]", tyname(e)))
+                } else {
+                    None
+                };
+            }
             "Option" | "Result" | "IOResultOr" => {
                 let inner = generic_arg(t)
                     .map(|a| self.qty(a))
@@ -505,6 +523,7 @@ impl Model {
             "bool" | "AtomicBool" => "false".into(),
             "LimboError" => "\"\"".into(),
             n if is_set_ty(n) => "Set()".into(),
+            "Vec" => "List()".into(),
             "Option" | "Result" | "IOResultOr" => {
                 let inner = generic_arg(t)
                     .map(|a| self.default_q(a))
@@ -1245,13 +1264,15 @@ impl<'a> Ex<'a> {
     }
 
     /// Submit the I/O `op` on `file`: the connection must have no pending I/O.
-    fn submit_io(&mut self, mut p: Path, op: &str, file: &str) -> Path {
+    fn submit_io(&mut self, mut p: Path, op: &str, file: &str, arg: &str, pages: &str) -> Path {
         let cur = self.read_var(&p, &io_place());
         self.assert(&p, format!("({cur}.st == \"none\")"));
         self.write_var(
             &mut p,
             &io_place(),
-            format!("{{ op: \"{op}\", file: \"{file}\", arg: 0, pages: Set(), st: \"pending\" }}"),
+            format!(
+                "{{ op: \"{op}\", file: \"{file}\", arg: {arg}, pages: {pages}, st: \"pending\" }}"
+            ),
         );
         p
     }
@@ -2275,10 +2296,11 @@ impl<'a> Ex<'a> {
                     return Val::Opaque;
                 }
                 if f.qa.has("var") {
+                    let vt = tyname(&f.ty);
                     return Val::Var(VarPlace {
                         name: format!("{ty}_{name}"),
                         idx: vec![],
-                        ty: tyname(&f.ty),
+                        ty: if vt == "Vec" { rty(&f.ty) } else { vt },
                         path: vec![],
                     });
                 }
@@ -2538,7 +2560,28 @@ impl<'a> Ex<'a> {
             let is_result =
                 matches!(&f.sig.output, syn::ReturnType::Type(_, t) if tyname(t) == "Result");
             let poll = qa.has("io_poll");
+            // `io_arg` and `io_pages` name the parameters that hold the argument and the page
+            // set of the I/O.
+            let param = |k: &str| {
+                qa.kv.get(k).map(|n| {
+                    f.sig
+                        .inputs
+                        .iter()
+                        .filter(|a| matches!(a, FnArg::Typed(_)))
+                        .position(|a| matches!(a, FnArg::Typed(t) if matches!(&*t.pat, Pat::Ident(pi) if pi.ident == n)))
+                        .unwrap_or_else(|| panic!("{ty}::{name}: no parameter {n} for {k}"))
+                })
+            };
+            let (ai, pi) = (param("io_arg"), param("io_pages"));
             return self.with_vals(p, args, move |s, p, vs| {
+                let mut q = |i: Option<usize>, d: &str| match i {
+                    None => d.to_string(),
+                    Some(i) => match s.rv(&p, vs[i].clone()) {
+                        Val::Q(e, _) => e,
+                        v => s.fail(format!("io_arg or io_pages is not a Quint value: {v:?}")),
+                    },
+                };
+                let (arg, pages) = (q(ai, "0"), q(pi, "Set()"));
                 let fixed = Val::Str(fparam.clone());
                 let fv = fi.map_or(&fixed, |i| &vs[i]);
                 let Val::Str(file) = fv else {
@@ -2558,12 +2601,12 @@ impl<'a> Ex<'a> {
                     }
                     if let Some(ps) = ps {
                         let some = Val::Variant("Some".into(), Some(Box::new(Val::Opaque)));
-                        let ps = s.submit_io(ps, &op, &file);
+                        let ps = s.submit_io(ps, &op, &file, &arg, &pages);
                         out.push((ps, Out::V(Val::Variant("Ok".into(), Some(Box::new(some))))));
                     }
                     return out;
                 }
-                let p = s.submit_io(p, &op, &file);
+                let p = s.submit_io(p, &op, &file, &arg, &pages);
                 let r = if is_result {
                     Val::Variant("Ok".into(), Some(Box::new(Val::Opaque)))
                 } else {
@@ -2810,6 +2853,23 @@ impl<'a> Ex<'a> {
                     vec![(p, Out::V(r))]
                 });
             }
+            if list_elem(&vp.ty).is_some() && matches!(m, "push" | "clear") {
+                let vp = vp.clone();
+                let m = m.to_string();
+                return self.with_vals(p, &args, move |s, mut p, vs| {
+                    let new = if m == "clear" {
+                        "List()".to_string()
+                    } else {
+                        let cur = s.read_var(&p, &vp);
+                        let x = s
+                            .q_text_typed(&vs[0], &list_elem(&vp.ty).unwrap())
+                            .unwrap_or_else(|| s.fail("push of an opaque value"));
+                        format!("{cur}.append({x})")
+                    };
+                    s.write_var(&mut p, &vp, new);
+                    vec![(p, Out::V(Val::Unit))]
+                });
+            }
             let opt = vp.ty == "Option" || vp.ty.starts_with("Option<");
             // An Option place stays a place, so that `x.as_mut().expect(..).f = v` writes it.
             if opt && matches!(m, "as_ref" | "as_mut") {
@@ -2965,6 +3025,27 @@ impl<'a> Ex<'a> {
         }
         let v = |x: Val| vec![(p.clone(), Out::V(x))];
         if let Val::Q(e, Some(t)) = &recv {
+            if let Some(el) = list_elem(t) {
+                let r = match m {
+                    "iter" => recv.clone(),
+                    "len" => Val::Q(format!("{e}.length()"), Some("u64".into())),
+                    "is_empty" => q(format!("({e}.length() == 0)")),
+                    "last" | "first" => {
+                        let at = if m == "last" {
+                            format!("{e}[{e}.length() - 1]")
+                        } else {
+                            format!("{e}[0]")
+                        };
+                        let d = self.default_by_name(&el);
+                        Val::Q(
+                            format!("(if ({e}.length() > 0) {{ tag: \"Some\", v: {at} }} else {{ tag: \"None\", v: {d} }})"),
+                            Some(format!("Option<{el}>")),
+                        )
+                    }
+                    _ => self.fail(format!("list method {m}")),
+                };
+                return v(r);
+            }
             if is_set_ty(t) {
                 let a = vs.first().and_then(|x| self.q_text(x, None));
                 let r = match m {
@@ -3419,8 +3500,8 @@ impl<'a> Ex<'a> {
 
     fn ev_for(&mut self, p: Path, f: &syn::ExprForLoop) -> Res {
         let mut p = p;
-        if let Some(set) = self.set_items(&mut p, &f.expr) {
-            return self.ev_for_set(p, f, set);
+        if let Some((set, el)) = self.set_items(&mut p, &f.expr) {
+            return self.ev_for_set(p, f, set, el);
         }
         let items = self.loop_items(&mut p, &f.expr);
         let mut active = vec![p];
@@ -3454,8 +3535,9 @@ impl<'a> Ex<'a> {
     /// Unrolls a `while` loop until no path stays in the loop. A path stays only while the
     /// condition can hold, so a CAS retry loop whose CAS cannot fail in one atomic step ends
     /// after one iteration.
-    /// The Quint set that a loop runs over, when the loop runs over a set place.
-    fn set_items(&mut self, p: &mut Path, e: &Expr) -> Option<String> {
+    /// The Quint set or list that a loop runs over, when the loop runs over a set or list
+    /// place. The second value is the element type of a list.
+    fn set_items(&mut self, p: &mut Path, e: &Expr) -> Option<(String, Option<String>)> {
         let mut e = e;
         loop {
             match e {
@@ -3477,18 +3559,32 @@ impl<'a> Ex<'a> {
         if !place {
             return None;
         }
-        match self.ev1(p, e) {
-            Val::Var(vp) if is_set_ty(&vp.ty) => Some(self.read_var(p, &vp)),
-            Val::Q(s, Some(t)) if is_set_ty(&t) => Some(s),
-            _ => None,
+        let (s, t) = match self.ev1(p, e) {
+            Val::Var(vp) => (self.read_var(p, &vp), vp.ty),
+            Val::Q(s, Some(t)) => (s, t),
+            _ => return None,
+        };
+        if is_set_ty(&t) {
+            Some((s, None))
+        } else {
+            list_elem(&t).map(|el| (s, Some(el)))
         }
     }
 
-    /// A loop over a set is a Quint `fold`. The accumulator holds the state variables that
-    /// the body writes. A Quint set has no order, so the body must give the same result in
-    /// any order. The body must not return, break, assign a local of the caller, or add a
-    /// nondeterministic choice, an assertion or a guard.
-    fn ev_for_set(&mut self, p: Path, f: &syn::ExprForLoop, set: String) -> Res {
+    /// A loop over a set is a Quint `fold`, and a loop over a list (element type `el`) is a
+    /// `foldl`. The accumulator holds the state variables that the body writes. A Quint set
+    /// has no order, so the body of a set loop must give the same result in any order. The
+    /// body must not return, break, assign a local of the caller, or add a nondeterministic
+    /// choice, an assertion or a guard.
+    fn ev_for_set(
+        &mut self,
+        p: Path,
+        f: &syn::ExprForLoop,
+        set: String,
+        el: Option<String>,
+    ) -> Res {
+        let xty = el.clone().unwrap_or_else(|| "u64".into());
+        let fold_fn = if el.is_some() { "foldl" } else { "fold" };
         let n = self.tmp;
         self.tmp += 1;
         let (acc, x) = (format!("__acc{n}"), format!("__x{n}"));
@@ -3500,7 +3596,7 @@ impl<'a> Ex<'a> {
                 q.st.insert(w.clone(), format!("{acc}.{w}"));
             }
             let mut binds = vec![];
-            for (_, bs) in s.pmatch(q.clone(), &f.pat, &Val::Q(x.clone(), Some("u64".into()))) {
+            for (_, bs) in s.pmatch(q.clone(), &f.pat, &Val::Q(x.clone(), Some(xty.clone()))) {
                 let Some(b) = bs else {
                     s.fail("refutable set loop pattern")
                 };
@@ -3547,7 +3643,7 @@ impl<'a> Ex<'a> {
             .map(|w| format!("{w}: {}", field(&q2, w)))
             .collect();
         let fold = self.hoist(format!(
-            "{set}.fold({{ {} }}, ({acc}, {x}) => {{ {} }})",
+            "{set}.{fold_fn}({{ {} }}, ({acc}, {x}) => {{ {} }})",
             init.join(", "),
             next.join(", ")
         ));
