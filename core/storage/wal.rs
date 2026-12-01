@@ -5,7 +5,6 @@ use crate::sync::Mutex;
 use crate::sync::OnceLock;
 use crate::types::IOResultOr;
 use crate::{turso_assert, turso_assert_greater_than, turso_debug_assert};
-use turso_macros::quint;
 use branches::mark_unlikely;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::array;
@@ -13,6 +12,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use strum::EnumString;
 use tracing::{instrument, Level};
+use turso_macros::quint;
 
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::RwLock;
@@ -4406,7 +4406,6 @@ impl Wal for WalFile {
         self.last_checksum()
     }
     #[instrument(skip_all, level = Level::DEBUG)]
-
     #[quint(action, args(rollback_to = "None"))]
     fn rollback(&self, rollback_to: Option<RollbackTo>) {
         let is_savepoint = rollback_to.is_some();
@@ -5080,6 +5079,7 @@ impl WalFile {
         self.coordination.wal_header().page_size
     }
 
+    #[quint(abstract(spec = "2 * frame_id", body_hash = "6df0afa4952dcfc7"))]
     fn frame_offset(&self, frame_id: u64) -> u64 {
         turso_assert_greater_than!(frame_id, 0, "Frame ID must be 1-based");
         let page_offset = (frame_id - 1) * (self.page_size() + WAL_FRAME_HEADER_SIZE as u32) as u64;
@@ -6640,6 +6640,20 @@ pub mod test {
         let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
         let snapshot = shared.read().last_checksum_and_max_frame();
         WalFile::new(io, shared, snapshot, buffer_pool)
+    }
+
+    /// Checks the `quint(abstract)` spec of frame_offset (slot 2 * frame_id): frame 1 starts
+    /// after the WAL header (slot 0), and frames do not overlap, so each frame has its own slots.
+    #[test]
+    fn quint_abstract_frame_offset() {
+        let (_io, _pool, wal) = make_initialized_memory_wal(1024);
+        assert_eq!(wal.frame_offset(1), WAL_HEADER_SIZE as u64);
+        for f in 1..10u64 {
+            assert_eq!(
+                wal.frame_offset(f + 1),
+                wal.frame_offset(f) + (WAL_FRAME_HEADER_SIZE + 1024) as u64
+            );
+        }
     }
 
     fn make_initialized_memory_wal(page_size: u32) -> (Arc<dyn IO>, Arc<BufferPool>, WalFile) {

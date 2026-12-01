@@ -44,7 +44,6 @@
 #![allow(clippy::arc_with_non_send_sync)]
 
 use crate::types::IOResultOr;
-use turso_macros::quint;
 use crate::{
     io_yield_one, turso_assert, turso_assert_eq, turso_assert_greater_than,
     types::{IOCompletions, IOResult},
@@ -54,6 +53,7 @@ use branches::{mark_unlikely, unlikely};
 use bytemuck::{Pod, Zeroable};
 use pack1::{I32BE, U16BE, U32BE};
 use tracing::{instrument, Level};
+use turso_macros::quint;
 
 use super::pager::PageRef;
 pub use super::pager::{PageContent, PageInner};
@@ -2176,6 +2176,10 @@ pub fn parse_wal_frame_header(frame: &[u8]) -> (WalFrameHeader, &[u8]) {
     (header, page)
 }
 
+#[quint(abstract(
+    spec = "{ page: page_number, txn: page, commit: db_size > 0, gen: wal_header, prev: prev_checksums }",
+    body_hash = "9d5d3ab768058d7b"
+))]
 pub fn prepare_wal_frame(
     buffer_pool: &Arc<BufferPool>,
     wal_header: &WalHeader,
@@ -2259,6 +2263,10 @@ pub(crate) fn recompute_wal_frame_checksum(
 }
 /// Writes the WAL header. The write is added to `group`, when given,
 /// before it is submitted.
+#[quint(abstract(
+    spec = "fs_pwrite(s, \"wal\", 0, header)",
+    body_hash = "3b83771b33d711e0"
+))]
 pub fn begin_write_wal_header<F: File + ?Sized>(
     io: &F,
     header: &WalHeader,
@@ -2658,6 +2666,106 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(group.len(), 1);
         assert!(group.completions().iter().all(|c| c.finished()));
+    }
+
+    /// Checks the `quint(abstract)` spec of begin_write_wal_header: the fn writes only slot 0
+    /// of the WAL (bytes 0..32), and the bytes decode to the given header.
+    #[test]
+    fn quint_abstract_begin_write_wal_header() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let file = io
+            .open_file("abstract-wal-header", crate::OpenFlags::Create, false)
+            .unwrap();
+        let header = WalHeader {
+            magic: WAL_MAGIC_LE,
+            file_format: 3007000,
+            page_size: 1024,
+            checkpoint_seq: 7,
+            salt_1: 0x1234_5678,
+            salt_2: 0x9abc_def0,
+            checksum_1: 0x1111_2222,
+            checksum_2: 0x3333_4444,
+        };
+        io.wait_for_completion(begin_write_wal_header(file.as_ref(), &header, None).unwrap())
+            .unwrap();
+        assert_eq!(file.size().unwrap(), WAL_HEADER_SIZE as u64);
+        let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let got2 = got.clone();
+        let buf = Arc::new(Buffer::new_temporary(WAL_HEADER_SIZE));
+        let c = Completion::new_read(
+            buf,
+            Box::new(move |res: Result<(Arc<Buffer>, i32), CompletionError>| {
+                let (b, n) = res.unwrap();
+                *got2.lock().unwrap() = b.as_slice()[..n as usize].to_vec();
+                None
+            }),
+        );
+        io.wait_for_completion(file.pread(0, c).unwrap()).unwrap();
+        let b = got.lock().unwrap().clone();
+        let be = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap());
+        let decoded = WalHeader {
+            magic: be(0),
+            file_format: be(4),
+            page_size: be(8),
+            checkpoint_seq: be(12),
+            salt_1: be(16),
+            salt_2: be(20),
+            checksum_1: be(24),
+            checksum_2: be(28),
+        };
+        assert_eq!(format!("{decoded:?}"), format!("{header:?}"));
+    }
+
+    /// Checks the `quint(abstract)` spec of prepare_wal_frame: the frame decodes to
+    /// { page: page_number, txn: page, commit: db_size > 0, gen: wal_header, prev: prev_checksums }.
+    /// `gen` is the header salts and `prev` is the checksum chain: the returned checksum is the
+    /// stored one, and it depends on prev_checksums.
+    #[test]
+    fn quint_abstract_prepare_wal_frame() {
+        let io: Arc<dyn crate::IO> = Arc::new(crate::MemoryIO::new());
+        let page_size: usize = 1024;
+        let buffer_pool = BufferPool::begin_init(&io, BufferPool::TEST_ARENA_SIZE);
+        buffer_pool.finalize_with_page_size(page_size).unwrap();
+        let header = WalHeader {
+            magic: WAL_MAGIC_LE,
+            file_format: 3007000,
+            page_size: page_size as u32,
+            checkpoint_seq: 3,
+            salt_1: 0x1234_5678,
+            salt_2: 0x9abc_def0,
+            checksum_1: 0x5555_6666,
+            checksum_2: 0x7777_8888,
+        };
+        let page = vec![0xAB; page_size];
+        for db_size in [0u32, 5] {
+            let prev = (header.checksum_1, header.checksum_2);
+            let (ck, buf) = prepare_wal_frame(
+                &buffer_pool,
+                &header,
+                prev,
+                header.page_size,
+                9,
+                db_size,
+                &page,
+            );
+            assert_eq!(buf.as_slice().len(), WAL_FRAME_HEADER_SIZE + page_size);
+            let (fh, body) = parse_wal_frame_header(buf.as_slice());
+            assert_eq!(fh.page_number, 9);
+            assert_eq!(fh.is_commit_frame(), db_size > 0);
+            assert_eq!((fh.salt_1, fh.salt_2), (header.salt_1, header.salt_2));
+            assert_eq!(body, &page[..]);
+            assert_eq!((fh.checksum_1, fh.checksum_2), ck);
+            let (ck2, _) = prepare_wal_frame(
+                &buffer_pool,
+                &header,
+                (prev.0 ^ 1, prev.1),
+                header.page_size,
+                9,
+                db_size,
+                &page,
+            );
+            assert_ne!(ck, ck2);
+        }
     }
 
     #[test]

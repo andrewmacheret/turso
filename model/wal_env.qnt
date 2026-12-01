@@ -125,13 +125,15 @@ module wal_env {
     val d = drv.get(c)
     val f = WalFile_max_frame.get(c) + 1
     val wid = gh.frames.keys().size() + 1
-    val fs1 = if (f == 1) fs_pwrite(fs, "wal", 0, WalHeader_checkpoint_seq) else fs
+    val fs1 = if (f == 1) begin_write_wal_header(fs, WalHeader_checkpoint_seq) else fs
+    val off = WalFile_frame_offset(f)
     all {
       d.ph == "write", f <= MAXF,
       WalFile_complete_append_frame(c, p, f),
-      fs' = fs_pwrite(fs_pwrite(fs1, "wal", 2 * f, wid), "wal", 2 * f + 1, wid),
-      gh' = gh.with("frames", gh.frames.put(wid, { page: p, txn: d.txn, commit: commit,
-                      gen: WalHeader_checkpoint_seq, prev: if (f > 1) wal_wid(fs.cache, f - 1) else 0 }))
+      // One writev of the frame header and body (pager.rs CommitState::PrepareFrames).
+      fs' = fs_pwrite(fs_pwrite(fs1, "wal", off, wid), "wal", off + 1, wid),
+      gh' = gh.with("frames", gh.frames.put(wid, prepare_wal_frame(WalHeader_checkpoint_seq,
+                      if (f > 1) wal_wid(fs.cache, f - 1) else 0, p, if (commit) 1 else 0, d.txn)))
               .with("tpages", gh.tpages.put(d.txn,
               (if (gh.tpages.keys().contains(d.txn)) gh.tpages.get(d.txn) else Set()).union(Set(p)))),
       drv' = drv.set(c, d.with("ph", if (commit) "syncing" else "write")),
