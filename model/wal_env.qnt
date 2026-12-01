@@ -195,6 +195,12 @@ module wal_env {
   action Ckpt_sync_backfill_proof(c: str): bool = all {
     Pager_checkpoint_phase_sync_backfill_proof(c), fs' = fs, gh' = gh, drv' = drv,
   }
+  action Ckpt_truncate_db(c: str): bool = all {
+    Pager_checkpoint_phase_truncate_db_file(c), fs' = fs, gh' = gh, drv' = drv,
+  }
+  action Ckpt_truncate_wal(c: str): bool = all {
+    Pager_checkpoint_phase_truncate_wal_file(c), fs' = fs, gh' = gh, drv' = drv,
+  }
   action Ckpt_publish(c: str): bool = all {
     Pager_checkpoint_phase_publish_backfill(c), fs' = fs, gh' = gh, drv' = drv,
   }
@@ -284,14 +290,14 @@ module wal_env {
     nondet c = CONNS.oneOf()
     nondet p = PAGES.oneOf()
     nondet b = Set(true, false).oneOf()
-    nondet m = Set(CheckpointMode_Passive, CheckpointMode_Restart).oneOf()
+    nondet m = Set(CheckpointMode_Passive, CheckpointMode_Restart, CheckpointMode_Truncate).oneOf()
     any {
       Drv_begin_read(c), Drv_read_result(c), Drv_end_read(c), Drv_begin_write(c),
       Drv_write_result(c), Drv_append(c, p, b), Env_pwrite_err(c), Env_complete_sync_ok(c),
       Env_complete_sync_err(c), Drv_commit(c), Drv_rollback(c), Drv_end_write(c),
       Ckpt_start(c, m),
       Ckpt_step(c), Ckpt_sync_db(c), Ckpt_read_db_identity(c), Ckpt_sync_backfill_proof(c),
-      Ckpt_publish(c), Ckpt_finalize(c), Ckpt_cleanup(c),
+      Ckpt_truncate_db(c), Ckpt_truncate_wal(c), Ckpt_publish(c), Ckpt_finalize(c), Ckpt_cleanup(c),
       Env_io_ok(c), Env_io_err(c), Env_crash,
     }
   }

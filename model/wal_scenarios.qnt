@@ -35,6 +35,24 @@ module wal_scenarios {
       Ckpt_publish("c1"), Ckpt_finalize("c1"), Ckpt_cleanup("c1"),
     }
   }
+  // c0 commits and c1 runs TRUNCATE checkpoints.
+  action step_truncate = {
+    nondet p = PAGES.oneOf()
+    nondet b = Set(true, false).oneOf()
+    any {
+      Drv_begin_read("c0"), Drv_read_result("c0"), Drv_end_read("c0"), Drv_begin_write("c0"),
+      Drv_write_result("c0"), Drv_append("c0", p, b), Env_complete_sync_ok("c0"),
+      Drv_commit("c0"), Drv_end_write("c0"),
+      all { WalSharedMetadata_max_frame > 0, Ckpt_start("c1", CheckpointMode_Truncate) },
+      Env_io_ok("c1"), Ckpt_step("c1"), Ckpt_truncate_db("c1"), Ckpt_sync_db("c1"),
+      Ckpt_truncate_wal("c1"), Ckpt_finalize("c1"), Ckpt_cleanup("c1"),
+    }
+  }
+  // A TRUNCATE checkpoint ended after it truncated and synced the WAL file. A violation is
+  // the witness.
+  val NotTruncateDone = not(WalHeader_checkpoint_seq > 0 and gh.acked.size() > 0
+    and fs.durable.keys().forall(k => k._1 != "wal")
+    and CheckpointPhase_is_NotCheckpointing(Pager_checkpoint_state.get("c1").phase))
   // A PASSIVE checkpoint backfilled frames and ended. A violation is the witness.
   val NotPassiveDone = not(WalSharedMetadata_nbackfills > 0
     and CheckpointPhase_is_NotCheckpointing(Pager_checkpoint_state.get("c1").phase))

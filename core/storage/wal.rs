@@ -1348,6 +1348,7 @@ impl WalCoordination for InProcessWalCoordination {
         }
     }
 
+    #[quint(opaque)]
     fn prepare_truncate(&self) -> Result<Arc<dyn File>> {
         let shared = self.shared.read();
         turso_assert!(
@@ -5008,6 +5009,7 @@ impl Wal for WalFile {
         self.max_frame.store(new_max_frame, Ordering::Release);
     }
 
+    #[quint(inline)]
     fn truncate_wal(
         &self,
         result: &mut CheckpointResult,
@@ -5661,6 +5663,7 @@ impl WalFile {
 
     /// Truncate WAL file to zero and sync it. Called by pager AFTER DB file is synced.
     #[aristo::intent("WAL truncate is atomic: no committed frame can be observed lost across the truncate operation\n", id = "aristos:wal_truncate_atomic_under_concurrent_writers", verify = "full", parent = "wal_protocol_correctness")]
+    #[quint(inline)]
     fn truncate_log(
         &self,
         result: &mut CheckpointResult,
@@ -5669,36 +5672,52 @@ impl WalFile {
         let file = self.coordination.prepare_truncate()?;
 
         if !result.wal_truncate_sent {
-            let c = Completion::new_trunc({
-                move |res| {
-                    if let Err(err) = res {
-                        tracing::debug!("WAL truncate failed: {err}")
-                    } else {
-                        tracing::trace!("WAL file truncated to 0 B");
-                    }
-                }
-            });
-            let c = file.truncate(0, c)?;
+            let c = self.truncate_wal_file(&file)?;
             result.wal_truncate_sent = true;
             // after truncation - there will be nothing in the WAL
             result.wal_max_frame = 0;
             result.wal_total_backfilled = 0;
             io_yield_one!(c);
         } else if !result.wal_sync_sent {
-            let c = file.sync(
-                Completion::new_sync(move |res| {
-                    if let Err(err) = res {
-                        tracing::debug!("WAL sync failed: {err}")
-                    } else {
-                        tracing::trace!("WAL file synced after truncation");
-                    }
-                }),
-                sync_type,
-            )?;
+            let c = self.sync_truncated_wal_file(&file, sync_type)?;
             result.wal_sync_sent = true;
             io_yield_one!(c);
         }
         Ok(IOResult::Done(()))
+    }
+
+    /// Truncates the WAL file to 0 bytes.
+    #[quint(io = "truncate", io_file = "wal")]
+    fn truncate_wal_file(&self, file: &Arc<dyn File>) -> Result<Completion> {
+        let c = Completion::new_trunc({
+            move |res| {
+                if let Err(err) = res {
+                    tracing::debug!("WAL truncate failed: {err}")
+                } else {
+                    tracing::trace!("WAL file truncated to 0 B");
+                }
+            }
+        });
+        file.truncate(0, c)
+    }
+
+    /// Syncs the WAL file after the truncate.
+    #[quint(io = "sync", io_file = "wal")]
+    fn sync_truncated_wal_file(
+        &self,
+        file: &Arc<dyn File>,
+        sync_type: FileSyncType,
+    ) -> Result<Completion> {
+        file.sync(
+            Completion::new_sync(move |res| {
+                if let Err(err) = res {
+                    tracing::debug!("WAL sync failed: {err}")
+                } else {
+                    tracing::trace!("WAL file synced after truncation");
+                }
+            }),
+            sync_type,
+        )
     }
 
     #[quint(inline)]

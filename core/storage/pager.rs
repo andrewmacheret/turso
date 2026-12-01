@@ -5427,6 +5427,16 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::TruncateDbFile. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::TruncateDbFile { sync_mode, clear_page_cache, page1_invalidated } = self.checkpoint_state.read().phase.clone()",
+        args(
+            sync_mode = "crate::SyncMode::Full",
+            clear_page_cache = "false",
+            page1_invalidated = "false"
+        )
+    )]
     fn checkpoint_phase_truncate_db_file(
         &self,
         sync_mode: crate::SyncMode,
@@ -5444,31 +5454,51 @@ impl Pager {
             result.db_truncate_sent
         };
 
-        if should_skip_truncate_db_file {
-            let mut state = self.checkpoint_state.write();
-            if sync_mode == crate::SyncMode::Off {
-                // Skip DB sync, proceed to WAL truncation
-                state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
-            } else {
-                // Sync DB first, then SyncDbFile will transition to TruncateWalFile
-                state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
+        if !should_skip_truncate_db_file {
+            // Invalidate page 1 (header) in cache before reading - checkpoint potentially wrote pages
+            // directly to DB file from the WAL, so the checkpointer connections' page 1 may have stale database_size.
+            if !page1_invalidated {
+                self.invalidate_cached_page1()?;
+                self.checkpoint_state.write().phase = CheckpointPhase::TruncateDbFile {
+                    sync_mode,
+                    clear_page_cache,
+                    page1_invalidated: true,
+                };
             }
-            return Ok(IOResult::Done(None));
+            if let Some(len) = return_if_io!(self.db_file_truncate_len()) {
+                let c = self.truncate_db_file(len)?;
+                self.checkpoint_state
+                    .write()
+                    .result
+                    .as_mut()
+                    .expect("result should be set")
+                    .db_truncate_sent = true;
+                io_yield_one!(c);
+            }
         }
-        // Invalidate page 1 (header) in cache before reading - checkpoint potentially wrote pages
-        // directly to DB file from the WAL, so the checkpointer connections' page 1 may have stale database_size.
-        if !page1_invalidated {
-            let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
-            self.page_cache.write().delete(page1_key)?;
-            let mut state = self.checkpoint_state.write();
-            state.phase = CheckpointPhase::TruncateDbFile {
-                sync_mode,
-                clear_page_cache,
-                page1_invalidated: true,
-            };
+        let mut state = self.checkpoint_state.write();
+        if sync_mode == crate::SyncMode::Off {
+            // Skip DB sync, proceed to WAL truncation
+            state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
+        } else {
+            // Sync DB first, then SyncDbFile will transition to TruncateWalFile
+            state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
         }
+        Ok(IOResult::Done(None))
+    }
 
-        // Truncate the database file unless already at correct size
+    /// Removes page 1 from the page cache.
+    #[quint(opaque)]
+    fn invalidate_cached_page1(&self) -> Result<()> {
+        let page1_key = PageCacheKey::new(DatabaseHeader::PAGE_ID);
+        self.page_cache.write().delete(page1_key)?;
+        Ok(())
+    }
+
+    /// The size in bytes of the database, or None when the database file is not longer than
+    /// the database or its size is not known.
+    #[quint(opaque)]
+    fn db_file_truncate_len(&self) -> IOResultOr<Option<usize>> {
         let db_size = return_if_io!(self.with_header(|header| header.database_size)).get();
         let page_size = self.get_page_size().unwrap_or_default();
         let expected = db_size as u64 * page_size.get() as u64;
@@ -5484,33 +5514,21 @@ impl Pager {
             }
         };
         if should_skip_db_truncate {
-            // No DB truncation needed (or unsupported size pre-check), move to next phase.
-            let mut state = self.checkpoint_state.write();
-            if sync_mode == crate::SyncMode::Off {
-                // Skip DB sync, proceed to WAL truncation
-                state.phase = CheckpointPhase::TruncateWalFile { clear_page_cache };
-            } else {
-                // Sync DB first, then SyncDbFile will transition to TruncateWalFile
-                state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
-            }
             return Ok(IOResult::Done(None));
         }
-        let c = self.db_file.truncate(
-            expected as usize,
+        Ok(IOResult::Done(Some(expected as usize)))
+    }
+
+    /// Truncates the database file to `len` bytes. The model has a fixed set of pages, so the
+    /// truncate removes no page there.
+    #[quint(io = "truncate_db_tail", io_file = "db")]
+    fn truncate_db_file(&self, len: usize) -> Result<Completion> {
+        self.db_file.truncate(
+            len,
             Completion::new_trunc(move |_| {
-                tracing::trace!(
-                    "Database file truncated to expected size: {} bytes",
-                    expected
-                );
+                tracing::trace!("Database file truncated to expected size: {} bytes", len);
             }),
-        )?;
-        self.checkpoint_state
-            .write()
-            .result
-            .as_mut()
-            .expect("result should be set")
-            .db_truncate_sent = true;
-        io_yield_one!(c);
+        )
     }
 
     /// One step of checkpoint_inner in CheckpointPhase::SyncDbFile. It returns `Done(None)`
@@ -5747,6 +5765,12 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::TruncateWalFile. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::TruncateWalFile { clear_page_cache } = self.checkpoint_state.read().phase.clone()",
+        args(wal = "self.wal", clear_page_cache = "false")
+    )]
     fn checkpoint_phase_truncate_wal_file(
         &self,
         wal: &Arc<dyn Wal>,

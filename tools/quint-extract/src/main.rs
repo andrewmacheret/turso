@@ -206,6 +206,20 @@ fn fty(t: &Type) -> String {
     }
 }
 
+/// The indices (among the typed parameters) of the `&mut` parameters of a fn.
+fn mut_params(sig: &Signature) -> Vec<usize> {
+    sig.inputs
+        .iter()
+        .filter_map(|a| match a {
+            FnArg::Typed(t) => Some(t),
+            FnArg::Receiver(_) => None,
+        })
+        .enumerate()
+        .filter(|(_, t)| matches!(&*t.ty, Type::Reference(r) if r.mutability.is_some()))
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// The type argument of a type name that `rty` made.
 fn inner_ty(t: &str) -> Option<String> {
     let i = t.find('<')?;
@@ -1578,6 +1592,15 @@ impl<'a> Ex<'a> {
         }
     }
 
+    /// The model value of pending I/O: `None`, or the unit value when the current function
+    /// returns `IOResultOr<()>`, because `Done(())` is the unit value there too.
+    fn pending_io(&self) -> Val {
+        match self.ret_ty.last() {
+            Some(Some(t)) if t == "IOResultOr<()>" => Val::Unit,
+            _ => Val::Variant("None".into(), None),
+        }
+    }
+
     fn ev_block(&mut self, p: Path, b: &Block) -> Res {
         let mut p = p;
         p.locals.push(vec![]);
@@ -1713,10 +1736,7 @@ impl<'a> Ex<'a> {
             // again after an environment action completes the I/O.
             "io_yield_one" => vec![(
                 p,
-                Out::Ret(Val::Variant(
-                    "Ok".into(),
-                    Some(Box::new(Val::Variant("None".into(), None))),
-                )),
+                Out::Ret(Val::Variant("Ok".into(), Some(Box::new(self.pending_io())))),
             )],
             // IOResult::IO is not in the model, so the macro is the `?` operator.
             "return_if_io" => {
@@ -2404,7 +2424,7 @@ impl<'a> Ex<'a> {
             "IOResult::Done" => return self.ev(p, args[0]),
             // Pending I/O is `Done(None)` in the model, as for io_yield_one. The I/O itself is
             // already submitted, so the completions are not evaluated.
-            "IOResult::IO" => return vec![(p, Out::V(Val::Variant("None".into(), None)))],
+            "IOResult::IO" => return vec![(p, Out::V(self.pending_io()))],
             "std::mem::replace" | "mem::replace" => {
                 let Expr::Reference(r) = args[0] else {
                     self.fail("mem::replace of a non-reference")
@@ -2578,9 +2598,41 @@ impl<'a> Ex<'a> {
         let self_ty = f.self_ty.clone();
         let sig = f.sig.clone();
         let block = f.block.clone();
-        self.with_vals(p, args, move |s, p, vs| {
+        let r = self.with_vals(p, args, move |s, p, vs| {
             s.inline(p, &self_ty, &sig, &block, recv.clone(), vs)
-        })
+        });
+        // A `&mut` parameter is a local of the inlined fn: write its final value back to the
+        // place that the caller passed.
+        let places: Vec<(usize, Expr)> = mut_params(&f.sig)
+            .into_iter()
+            .map(|i| {
+                let e = match args[i] {
+                    Expr::Reference(r) => (*r.expr).clone(),
+                    e => e.clone(),
+                };
+                (i, e)
+            })
+            .collect();
+        let mut out = r;
+        for (i, place) in places {
+            let tmp = syn::Ident::new(&format!("__qmut{i}"), proc_macro2::Span::call_site());
+            let asg: Expr = match &place {
+                Expr::Path(_) => syn::parse_quote!(#place = #tmp),
+                _ => syn::parse_quote!(*#place = #tmp),
+            };
+            let mut next = vec![];
+            for (p, o) in out {
+                match o {
+                    Out::V(v) => next.extend(self.ev(p, &asg).into_iter().map(|(p, o)| match o {
+                        Out::V(_) => (p, Out::V(v.clone())),
+                        o => (p, o),
+                    })),
+                    o => next.push((p, o)),
+                }
+            }
+            out = next;
+        }
+        out
     }
 
     fn inline(
@@ -2638,10 +2690,34 @@ impl<'a> Ex<'a> {
         let r = self.ev_block(p, block);
         self.self_ty.pop();
         let many = r.len() > 1;
+        let muts: Vec<(usize, String)> = mut_params(sig)
+            .into_iter()
+            .map(|i| {
+                match sig
+                    .inputs
+                    .iter()
+                    .filter(|a| matches!(a, FnArg::Typed(_)))
+                    .nth(i)
+                {
+                    Some(FnArg::Typed(t)) => match &*t.pat {
+                        Pat::Ident(pi) => (i, pi.ident.to_string()),
+                        _ => self.fail("pattern parameter"),
+                    },
+                    _ => unreachable!(),
+                }
+            })
+            .collect();
         let out: Res = r
             .into_iter()
             .map(|(mut p, o)| {
+                let finals: Vec<(usize, Val)> = muts
+                    .iter()
+                    .map(|(i, n)| (*i, p.lookup(n).expect("parameter")))
+                    .collect();
                 p.locals = saved.clone();
+                for (i, v) in finals {
+                    p.bind(&format!("__qmut{i}"), v);
+                }
                 let mut v = match o {
                     Out::V(v) | Out::Ret(v) => v,
                     _ => self.fail("break outside of loop"),
