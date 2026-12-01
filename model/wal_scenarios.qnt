@@ -4,6 +4,7 @@ module wal_scenarios {
   import wal_gen.* from "./wal_gen"
   import wal_env.* from "./wal_env"
   import wal_props.* from "./wal_props"
+  import fs.* from "./fs"
 
   // c0 commits, c1 runs RESTART checkpoints whose DB fsync fails, c0 commits again into the
   // new WAL generation, then the process crashes.
@@ -22,8 +23,9 @@ module wal_scenarios {
   }
   val WitRestartAck = WalHeader_checkpoint_seq > 0 and gh.acked.size() > 0
   // A DB fsync error left pages only in the cache, and the new WAL generation is durable.
-  val WitDbLostNewGen = fs.dlost.size() > 0 and fs.hd > 0 and fs.hd == WalHeader_checkpoint_seq
-  val WitDbLost = fs.dlost.size() > 0
+  val WitDbLost = fs_lost(fs, "db").size() > 0
+  val WitDbLostNewGen = WitDbLost and fs_get(fs.durable, "wal", 0, 0) > 0
+    and fs_get(fs.durable, "wal", 0, 0) == WalHeader_checkpoint_seq
   val NotDbLostNewGen = not(WitDbLostNewGen)
   // This step finds an AckedSurvivesCrash violation: RESTART calls restart_log before the DB
   // fsync, the DB fsync fails, cleanup_after_checkpoint_failure releases the guard, the next
