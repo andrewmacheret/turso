@@ -631,6 +631,8 @@ struct Ex<'a> {
     guards: Vec<String>,
     tmp: usize,
     self_ty: Vec<String>,
+    /// Rust return type (as `rty` writes it) of each inlined fn that runs.
+    ret_ty: Vec<Option<String>>,
     ctx: String,
     /// Quint expression -> name of the `val` that holds it.
     hoisted: HashMap<String, String>,
@@ -774,7 +776,11 @@ impl<'a> Ex<'a> {
     /// not hold.
     fn block(&mut self, p: &Path) -> Res {
         let c = and_all(&p.conds);
-        let g = if c == "true" { "false".to_string() } else { not(&c) };
+        let g = if c == "true" {
+            "false".to_string()
+        } else {
+            not(&c)
+        };
         self.guards.push(g);
         vec![]
     }
@@ -973,6 +979,38 @@ impl<'a> Ex<'a> {
         })
     }
 
+    /// `v` as a Quint value of Rust type `ty` when `v` is a std variant (Some, None, Ok, Err).
+    /// The payload of a variant then gets its default from `ty`, so that all values of the
+    /// type have one Quint type.
+    fn typed_std(&mut self, v: Val, ty: Option<&str>) -> Val {
+        let (Val::Variant(c, _), Some(t)) = (&v, ty) else {
+            return v;
+        };
+        if !matches!(c.as_str(), "Some" | "Ok" | "None" | "Err") {
+            return v;
+        }
+        match self.q_text_typed(&v, t) {
+            Some(e) => Val::Q(e, Some(t.to_string())),
+            None => v,
+        }
+    }
+
+    /// The Rust type name of a value, when the value knows it.
+    fn val_ty(&self, v: &Val) -> Option<String> {
+        match v {
+            Val::Q(_, Some(t)) | Val::Rec(t, _) => Some(t.clone()),
+            Val::Variant(c, Some(p)) if c == "Some" => Some(format!("Option<{}>", self.val_ty(p)?)),
+            Val::Variant(c, Some(p)) if c == "Ok" => Some(format!("Result<{}>", self.val_ty(p)?)),
+            Val::Variant(c, _) => self
+                .m
+                .enums
+                .keys()
+                .find(|e| c.starts_with(&format!("{e}_")))
+                .cloned(),
+            _ => None,
+        }
+    }
+
     /// Merge values that flow from disjoint paths: `if c0 then v0 else if c1 then v1 ... else vn`.
     fn merge_vals(&mut self, cs: &[String], vs: &[Val]) -> Option<Val> {
         if vs.iter().all(|v| *v == vs[0]) {
@@ -1044,7 +1082,13 @@ impl<'a> Ex<'a> {
             }
         }
         if let Some(t) = std_ty {
-            ty = Some(t.into());
+            // Keep the payload type when one of the values knows it, so that a method call
+            // on the payload of the merged value finds its impl.
+            ty = vs
+                .iter()
+                .filter_map(|v| self.val_ty(v))
+                .find(|t| t.contains('<'))
+                .or(Some(t.into()));
         }
         let mut qs = vec![];
         for v in vs {
@@ -1142,10 +1186,14 @@ impl<'a> Ex<'a> {
         }
         let out = match &g[0].1 {
             Out::V(_) | Out::Ret(_) => {
+                let rt = match &g[0].1 {
+                    Out::Ret(_) => self.ret_ty.last().cloned().flatten(),
+                    _ => None,
+                };
                 let vs: Vec<Val> = g
                     .iter()
                     .map(|(_, o)| match o {
-                        Out::V(v) | Out::Ret(v) => v.clone(),
+                        Out::V(v) | Out::Ret(v) => self.typed_std(v.clone(), rt.as_deref()),
                         _ => unreachable!(),
                     })
                     .collect();
@@ -2425,9 +2473,11 @@ impl<'a> Ex<'a> {
         // environment action completes it.
         if let Some(op) = qa.kv.get("io") {
             let op = op.clone();
-            let fparam = qa.kv.get("io_file").cloned().unwrap_or_else(|| {
-                self.fail(format!("{ty}::{name}: io without io_file"))
-            });
+            let fparam = qa
+                .kv
+                .get("io_file")
+                .cloned()
+                .unwrap_or_else(|| self.fail(format!("{ty}::{name}: io without io_file")));
             let fi = f
                 .sig
                 .inputs
@@ -2435,10 +2485,14 @@ impl<'a> Ex<'a> {
                 .filter(|a| matches!(a, FnArg::Typed(_)))
                 .position(|a| matches!(a, FnArg::Typed(t) if matches!(&*t.pat, Pat::Ident(pi) if pi.ident == fparam)))
                 .unwrap_or_else(|| self.fail(format!("{ty}::{name}: no parameter {fparam}")));
-            let is_result = matches!(&f.sig.output, syn::ReturnType::Type(_, t) if tyname(t) == "Result");
+            let is_result =
+                matches!(&f.sig.output, syn::ReturnType::Type(_, t) if tyname(t) == "Result");
             return self.with_vals(p, args, move |s, mut p, vs| {
                 let Val::Str(file) = &vs[fi] else {
-                    s.fail(format!("io file is not a #[quint(file)] field: {:?}", vs[fi]))
+                    s.fail(format!(
+                        "io file is not a #[quint(file)] field: {:?}",
+                        vs[fi]
+                    ))
                 };
                 let cur = s.read_var(&p, &io_place());
                 s.assert(&p, format!("({cur}.st == \"none\")"));
@@ -2536,8 +2590,14 @@ impl<'a> Ex<'a> {
             syn::ReturnType::Type(_, t) => Some(tyname(t)),
             _ => None,
         };
+        let ret_rty = match &sig.output {
+            syn::ReturnType::Type(_, t) => Some(rty(t)),
+            _ => None,
+        };
+        self.ret_ty.push(ret_rty.clone());
         let r = self.ev_block(p, block);
         self.self_ty.pop();
+        let many = r.len() > 1;
         let out: Res = r
             .into_iter()
             .map(|(mut p, o)| {
@@ -2546,12 +2606,16 @@ impl<'a> Ex<'a> {
                     Out::V(v) | Out::Ret(v) => v,
                     _ => self.fail("break outside of loop"),
                 };
+                if many {
+                    v = self.typed_std(v, ret_rty.as_deref());
+                }
                 if let (Val::Q(e, None), Some(t)) = (&v, &ret_ty) {
                     v = Val::Q(e.clone(), Some(t.clone()));
                 }
                 (p, Out::V(v))
             })
             .collect();
+        self.ret_ty.pop();
         self.merge(out)
     }
 
@@ -2596,7 +2660,8 @@ impl<'a> Ex<'a> {
             if opt && matches!(m, "as_ref" | "as_mut") {
                 return vec![(p, Out::V(recv.clone()))];
             }
-            if matches!(m, "expect" | "unwrap") && vp.ty.starts_with("Option<") && vp.idx.is_empty() {
+            if matches!(m, "expect" | "unwrap") && vp.ty.starts_with("Option<") && vp.idx.is_empty()
+            {
                 let mut vp = vp.clone();
                 let cur = self.read_var(&p, &vp);
                 self.assert(&p, format!("({cur}.tag == \"Some\")"));
@@ -2932,6 +2997,9 @@ impl<'a> Ex<'a> {
                     (f.unwrap(), Val::Opaque, false),
                 ]
             }
+            // An Option field with `dyn_impl` always holds the object in the model.
+            Val::Obj(_) if ctor == "Some" => vec![(p, v.clone(), true)],
+            Val::Obj(_) if ctor == "None" => vec![(p, Val::Opaque, false)],
             _ => self.fail(format!("constructor test {ctor} on {v:?}")),
         }
     }
@@ -3303,8 +3371,8 @@ fn quint_param_ty(m: &Model, t: &Type) -> Option<String> {
 /// parameters of the fn. Paths that fail the guard are blocked. A bound value that is opaque
 /// keeps the value of the parameter.
 fn guard(ex: &mut Ex, p: Path, g: &str, aname: &str) -> Path {
-    let ge: syn::ExprIf = syn::parse_str(&format!("if {g} {{}}"))
-        .unwrap_or_else(|e| panic!("{aname}: guard: {e}"));
+    let ge: syn::ExprIf =
+        syn::parse_str(&format!("if {g} {{}}")).unwrap_or_else(|e| panic!("{aname}: guard: {e}"));
     let mut kept = vec![];
     let (e, pat) = match &*ge.cond {
         Expr::Let(l) => (&*l.expr, Some(&*l.pat)),
@@ -3373,6 +3441,7 @@ fn gen_action(
         guards: vec![],
         tmp: 0,
         self_ty: vec![ty.clone()],
+        ret_ty: vec![],
         ctx: aname.clone(),
         hoisted: HashMap::new(),
         bits: HashMap::new(),
@@ -3574,8 +3643,7 @@ fn main() {
         }
     }
     // The pending I/O of each connection (fs.qnt), when a fn submits I/O.
-    if m
-        .fns
+    if m.fns
         .values()
         .any(|f| f.qa.as_ref().is_some_and(|q| q.kv.contains_key("io")))
     {
@@ -3721,6 +3789,7 @@ fn main() {
         guards: vec![],
         tmp: 0,
         self_ty: vec![],
+        ret_ty: vec![],
         ctx: "init".into(),
         hoisted: HashMap::new(),
         bits: HashMap::new(),

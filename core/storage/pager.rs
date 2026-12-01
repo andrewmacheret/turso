@@ -39,6 +39,7 @@ use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
 use std::cell::UnsafeCell;
 use tracing::{instrument, trace, Level};
+use turso_macros::quint;
 
 use super::btree::offset::{
     BTREE_CELL_CONTENT_AREA, BTREE_CELL_COUNT, BTREE_FIRST_FREEBLOCK, BTREE_FRAGMENTED_BYTES_COUNT,
@@ -1259,6 +1260,7 @@ enum CommitState {
     AutoCheckpoint,
 }
 
+#[quint(record)]
 #[derive(Debug, Default)]
 struct PagerCheckpointState {
     phase: CheckpointPhase,
@@ -1279,11 +1281,13 @@ struct PendingCheckpointDbIdentityRead {
     completion: Option<Completion>,
 }
 
+#[quint(sum)]
 #[derive(Clone, Debug, Default)]
 enum CheckpointPhase {
     #[default]
     NotCheckpointing,
     Checkpoint {
+        #[quint(payload)]
         mode: CheckpointMode,
         sync_mode: crate::SyncMode,
         clear_page_cache: bool,
@@ -1306,11 +1310,13 @@ enum CheckpointPhase {
     /// Wait for backend-specific durable proof sync to finish before publishing nbackfills.
     SyncBackfillProof {
         clear_page_cache: bool,
+        #[quint(payload)]
         max_frame: u64,
     },
     /// Publish the durable backfill progress after the proof is installed and synced.
     PublishBackfill {
         clear_page_cache: bool,
+        #[quint(payload)]
         max_frame: u64,
     },
     /// Truncate the WAL file after DB file is safely synced (only for TRUNCATE checkpoint mode).
@@ -1692,11 +1698,14 @@ impl SharedPagerState {
 /// The pager interface implements the persistence layer by providing access
 /// to pages of the database file, including caching, concurrency control, and
 /// transaction management.
+#[quint(state, per_conn)]
 pub struct Pager {
     /// Source of the database pages.
+    #[quint(file = "db")]
     pub db_file: Arc<dyn DatabaseStorage>,
     /// The write-ahead log (WAL) for the database.
     /// in-memory databases, ephemeral tables and ephemeral indexes do not have a WAL.
+    #[quint(dyn_impl = "WalFile")]
     pub(crate) wal: Option<Arc<dyn Wal>>,
     /// A page cache for the database.
     page_cache: Arc<RwLock<PageCache>>,
@@ -1727,6 +1736,7 @@ pub struct Pager {
     subjournal: RwLock<Option<Subjournal>>,
     savepoints: Arc<RwLock<Vec<Savepoint>>>,
     commit_info: RwLock<CommitInfo>,
+    #[quint(var)]
     checkpoint_state: RwLock<PagerCheckpointState>,
     syncing: Arc<AtomicBool>,
     auto_vacuum_mode: AtomicU8,
@@ -2189,6 +2199,7 @@ impl Pager {
     /// Invalidate every cursor's page stack. Called from rollback — pinned
     /// pages may now hold pre-rollback bytes (cf. saveAllCursors in
     /// sqlite3BtreeRollback, btree.c:4485).
+    #[quint(opaque)]
     pub(crate) fn invalidate_all_cursors(&self) {
         let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
             let registry = self.cursor_registry.lock();
@@ -2214,6 +2225,7 @@ impl Pager {
     /// Get the sync type setting.
     /// On non-Apple platforms, always returns Fsync (compile-time constant).
     #[cfg(target_vendor = "apple")]
+    #[quint(opaque)]
     #[inline]
     pub fn get_sync_type(&self) -> FileSyncType {
         self.sync_type.get()
@@ -2222,6 +2234,7 @@ impl Pager {
     /// Get the sync type setting.
     /// On non-Apple platforms, always returns Fsync (compile-time constant).
     #[cfg(not(target_vendor = "apple"))]
+    #[quint(opaque)]
     #[inline]
     pub fn get_sync_type(&self) -> FileSyncType {
         FileSyncType::Fsync
@@ -5151,6 +5164,7 @@ impl Pager {
         )
     }
 
+    #[quint(inline)]
     fn reset_checkpoint_state(&self) {
         self.clear_checkpoint_state();
         self.commit_info.write().state = CommitState::PrepareWal;
@@ -5159,6 +5173,7 @@ impl Pager {
 
     /// Reset checkpoint state machine to initial state.
     /// Use this to clean up after a failed explicit checkpoint (PRAGMA wal_checkpoint).
+    #[quint(inline)]
     pub fn clear_checkpoint_state(&self) {
         let mut state = self.checkpoint_state.write();
         state.phase = CheckpointPhase::NotCheckpointing;
@@ -5173,6 +5188,12 @@ impl Pager {
         self.cleanup_after_checkpoint_failure();
     }
 
+    /// In the model, this step runs after a checkpoint step failed.
+    #[quint(
+        action,
+        io_err,
+        guard = "!matches!(self.checkpoint_state.read().phase, CheckpointPhase::NotCheckpointing)"
+    )]
     pub fn cleanup_after_checkpoint_failure(&self) {
         self.reset_checkpoint_state();
         if let Some(wal) = self.wal.as_ref() {
@@ -5180,6 +5201,7 @@ impl Pager {
         }
     }
 
+    #[quint(inline)]
     fn next_post_sync_checkpoint_phase(&self, clear_page_cache: bool) -> CheckpointPhase {
         let state = self.checkpoint_state.read();
         let result = state.result.as_ref().expect("result should be set");
@@ -5190,29 +5212,35 @@ impl Pager {
                 CheckpointMode::Restart | CheckpointMode::Truncate { .. }
             )
         {
-            // if we are using a custom codec, then we might have to read the whole page 1 so that
-            // it can be decoded. Otherwise reading the header is enough.
-            let read_page = self.io_ctx.read().has_codec_transform();
-            let read_size = if read_page {
-                self.get_page_size_unchecked().get() as usize
-            } else {
-                PageSize::MIN as usize
-            };
             return CheckpointPhase::ReadDbIdentity {
                 clear_page_cache,
-                read: PendingCheckpointDbIdentityRead {
-                    max_frame: result.wal_total_backfilled,
-                    header_buf: Arc::new(Buffer::new_temporary(read_size)),
-                    bytes_read: Arc::new(AtomicUsize::new(usize::MAX)),
-                    read_page,
-                    completion: None,
-                },
+                read: self.new_db_identity_read(result.wal_total_backfilled),
             };
         }
         if matches!(mode, CheckpointMode::Truncate { .. }) {
             CheckpointPhase::TruncateWalFile { clear_page_cache }
         } else {
             CheckpointPhase::Finalize { clear_page_cache }
+        }
+    }
+
+    /// The pending read of the database identity for a backfill up to `max_frame`.
+    #[quint(opaque)]
+    fn new_db_identity_read(&self, max_frame: u64) -> PendingCheckpointDbIdentityRead {
+        // if we are using a custom codec, then we might have to read the whole page 1 so that
+        // it can be decoded. Otherwise reading the header is enough.
+        let read_page = self.io_ctx.read().has_codec_transform();
+        let read_size = if read_page {
+            self.get_page_size_unchecked().get() as usize
+        } else {
+            PageSize::MIN as usize
+        };
+        PendingCheckpointDbIdentityRead {
+            max_frame,
+            header_buf: Arc::new(Buffer::new_temporary(read_size)),
+            bytes_read: Arc::new(AtomicUsize::new(usize::MAX)),
+            read_page,
+            completion: None,
         }
     }
 
@@ -5321,6 +5349,14 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::NotCheckpointing. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        guard = "matches!(self.checkpoint_state.read().phase, CheckpointPhase::NotCheckpointing)",
+        args(
+            lock_source = "CheckpointLockSource::Acquire",
+            clear_page_cache = "false"
+        )
+    )]
     fn checkpoint_phase_start(
         &self,
         mode: CheckpointMode,
@@ -5341,6 +5377,18 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::Checkpoint. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    // The guard binds `mode` and replaces the `args` value.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::Checkpoint { mode, sync_mode, clear_page_cache } = self.checkpoint_state.read().phase.clone()",
+        args(
+            wal = "self.wal",
+            mode = "CheckpointMode::Restart",
+            sync_mode = "crate::SyncMode::Full",
+            clear_page_cache = "false"
+        )
+    )]
     fn checkpoint_phase_checkpoint(
         &self,
         wal: &Arc<dyn Wal>,
@@ -5464,6 +5512,12 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::SyncDbFile. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::SyncDbFile { clear_page_cache } = self.checkpoint_state.read().phase.clone()",
+        args(clear_page_cache = "false")
+    )]
     fn checkpoint_phase_sync_db_file(
         &self,
         clear_page_cache: bool,
@@ -5601,6 +5655,12 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::PublishBackfill. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::PublishBackfill { clear_page_cache, max_frame } = self.checkpoint_state.read().phase.clone()",
+        args(wal = "self.wal", clear_page_cache = "false", max_frame = "0")
+    )]
     fn checkpoint_phase_publish_backfill(
         &self,
         wal: &Arc<dyn Wal>,
@@ -5688,6 +5748,12 @@ impl Pager {
 
     /// One step of checkpoint_inner in CheckpointPhase::Finalize. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next phase.
+    #[quint(
+        action,
+        io_ready,
+        guard = "let CheckpointPhase::Finalize { clear_page_cache } = self.checkpoint_state.read().phase.clone()",
+        args(clear_page_cache = "false")
+    )]
     fn checkpoint_phase_finalize(
         &self,
         clear_page_cache: bool,

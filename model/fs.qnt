@@ -45,6 +45,24 @@ module fs {
     s.with("durable", fs_write_back(s, written.intersect(fs_dirty_of(s, f))))
      .with("dirty", s.dirty.exclude(fs_dirty_of(s, f)))
 
+  // The pending I/O of one connection. The generated code submits an operation (st
+  // "pending"). Env_io_ok and Env_io_err complete it (st "ok" or "err"), and the next step of
+  // the connection consumes the result (st "none").
+  type Io = { op: str, file: str, arg: int, st: str }
+  pure val IO_NONE: Io = { op: "", file: "", arg: 0, st: "none" }
+  pure val IO_ERR: Io = { op: "", file: "", arg: 0, st: "err" }
+  pure def io_ready(x: Io): bool = x.st == "none" or x.st == "ok"
+
+  // The file system after the pending operation x completed without an error.
+  pure def fs_io_ok(s: Fs, x: Io): Fs =
+    if (x.op == "sync") fs_fsync_ok(s, x.file)
+    else if (x.op == "truncate") fs_truncate(s, x.file, x.arg)
+    else s
+  // The file system after the pending operation x failed. A failed fsync writes back the
+  // keys in `written`.
+  pure def fs_io_err(s: Fs, x: Io, written: Set[Key]): Fs =
+    if (x.op == "sync") fs_fsync_err(s, x.file, written) else s
+
   pure def fs_crash(s: Fs, keep: Set[Key]): Fs = {
     val d = fs_write_back(s, keep.intersect(s.dirty))
     { cache: d, durable: d, dirty: Set() }

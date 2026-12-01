@@ -83,6 +83,7 @@ pub struct CheckpointResult {
 }
 
 impl Drop for CheckpointResult {
+    #[quint(drop)]
     fn drop(&mut self) {
         let _ = self.maybe_guard.take();
     }
@@ -117,6 +118,7 @@ impl CheckpointResult {
         // (wal_max_frame=0) but the file still contains old frames.
         self.everything_backfilled()
     }
+    #[quint(inline)]
     pub fn release_guard(&mut self) {
         let _ = self.maybe_guard.take();
     }
@@ -3301,6 +3303,7 @@ enum CheckpointLocks {
 /// CheckpointLockSource says whether the checkpoint state machine should acquire checkpoint_lock
 /// itself or consume checkpoint_lock already held by the caller.
 /// Most of the time, the default `Acquire` is used, except for VACUUM.
+#[quint(sum)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CheckpointLockSource {
     #[default]
@@ -4316,6 +4319,7 @@ impl Wal for WalFile {
         self.checkpoint_inner(pager, mode, CheckpointLockSource::Acquire, sync_mode)
     }
 
+    #[quint(inline)]
     fn checkpoint_step(
         &self,
         pager: &Pager,
@@ -4323,12 +4327,13 @@ impl Wal for WalFile {
         lock_source: CheckpointLockSource,
         sync_mode: SyncMode,
     ) -> IOResultOr<Option<CheckpointResult>> {
-        self.checkpoint_dispatch(pager, mode, lock_source, sync_mode)
-            .inspect_err(|e| {
-                tracing::debug!("WAL checkpoint failed: {e}");
-                let _ = self.checkpoint_guard.write().take();
-                self.ongoing_checkpoint.write().state = CheckpointState::Start;
-            })
+        let res = self.checkpoint_dispatch(pager, mode, lock_source, sync_mode);
+        if let Err(e) = &res {
+            tracing::debug!("WAL checkpoint failed: {e}");
+            let _ = self.checkpoint_guard.write().take();
+            self.ongoing_checkpoint.write().state = CheckpointState::Start;
+        }
+        res
     }
 
     fn vacuum_checkpoint_with_held_lock(
@@ -5176,6 +5181,7 @@ impl WalFile {
     }
 
     /// The step of the checkpoint state machine for its current state.
+    #[quint(inline)]
     fn checkpoint_dispatch(
         &self,
         pager: &Pager,
@@ -5186,32 +5192,33 @@ impl WalFile {
         let state = self.ongoing_checkpoint.read().state.clone();
         tracing::debug!(?state);
         match state {
-                // Acquire the relevant exclusive locks and checkpoint_lock
-                // so no other checkpointer can run. fsync WAL if there are unapplied frames.
-                // Decide the largest frame we are allowed to back‑fill.
-                CheckpointState::Start => self.checkpoint_start(mode, lock_source, sync_mode),
-                // Durability barrier: fsync the WAL so every frame selected
-                // for backfill is on stable storage before any of them is
-                // copied into the database file. Without it, a crash during
-                // the backfill could persist some DB pages while recovery
-                // drops the unsynced WAL tail — a torn database that matches
-                // no committed prefix.
-                CheckpointState::SyncWal => self.checkpoint_sync_wal(pager),
-                // For locality, reading is ordered by frame ID, and writing ordered by page ID.
-                // the more consecutive page ID's that we submit together, the fewer overall
-                // write/writev syscalls made. All I/O during checkpointing is now in a single step
-                // to prevent serialization, and we try to issue reads and flush batches concurrently
-                // if at all possible, at the cost of some batching potential.
-                CheckpointState::Processing => self.checkpoint_processing(pager),
-                // All eligible frames copied to the db file.
-                // Compute checkpoint result, update nBackfills, restart log if needed.
-                CheckpointState::DetermineResult => self.checkpoint_determine_result(mode),
-                CheckpointState::Finalize { .. } => self.checkpoint_finalize(mode),
+            // Acquire the relevant exclusive locks and checkpoint_lock
+            // so no other checkpointer can run. fsync WAL if there are unapplied frames.
+            // Decide the largest frame we are allowed to back‑fill.
+            CheckpointState::Start => self.checkpoint_start(mode, lock_source, sync_mode),
+            // Durability barrier: fsync the WAL so every frame selected
+            // for backfill is on stable storage before any of them is
+            // copied into the database file. Without it, a crash during
+            // the backfill could persist some DB pages while recovery
+            // drops the unsynced WAL tail — a torn database that matches
+            // no committed prefix.
+            CheckpointState::SyncWal => self.checkpoint_sync_wal(pager),
+            // For locality, reading is ordered by frame ID, and writing ordered by page ID.
+            // the more consecutive page ID's that we submit together, the fewer overall
+            // write/writev syscalls made. All I/O during checkpointing is now in a single step
+            // to prevent serialization, and we try to issue reads and flush batches concurrently
+            // if at all possible, at the cost of some batching potential.
+            CheckpointState::Processing => self.checkpoint_processing(pager),
+            // All eligible frames copied to the db file.
+            // Compute checkpoint result, update nBackfills, restart log if needed.
+            CheckpointState::DetermineResult => self.checkpoint_determine_result(mode),
+            CheckpointState::Finalize { .. } => self.checkpoint_finalize(mode),
         }
     }
 
     /// One step of checkpoint_inner in CheckpointState::Start. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
+    #[quint(env)]
     fn checkpoint_start(
         &self,
         mode: CheckpointMode,
@@ -5325,6 +5332,7 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::SyncWal. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
+    #[quint(env)]
     fn checkpoint_sync_wal(&self, pager: &Pager) -> IOResultOr<Option<CheckpointResult>> {
         let c = self.sync(pager.get_sync_type())?;
         self.ongoing_checkpoint.write().state = CheckpointState::Processing;
@@ -5333,6 +5341,7 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::Processing. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
+    #[quint(env)]
     fn checkpoint_processing(&self, pager: &Pager) -> IOResultOr<Option<CheckpointResult>> {
         // Gather I/O completions using a completion group
         let mut nr_completions = 0;
@@ -5427,7 +5436,7 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::DetermineResult. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
-    #[quint(action, ret)]
+    #[quint(inline)]
     fn checkpoint_determine_result(
         &self,
         mode: CheckpointMode,
@@ -5474,7 +5483,7 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::Finalize. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
-    #[quint(action, ret)]
+    #[quint(inline)]
     fn checkpoint_finalize(&self, mode: CheckpointMode) -> IOResultOr<Option<CheckpointResult>> {
         // NOTE: For TRUNCATE mode, WAL truncation is NOT done here.
         // It is deferred to pager.rs after the DB file has been synced,

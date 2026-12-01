@@ -768,6 +768,7 @@ pub fn write_pages_vectored(
     Ok(completions.len())
 }
 
+#[quint(io = "sync", io_file = "db_file")]
 #[instrument(skip_all, level = Level::DEBUG)]
 pub fn begin_sync(
     db_file: &dyn DatabaseStorage,
