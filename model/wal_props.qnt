@@ -5,8 +5,8 @@ module wal_props {
   import wal_env.* from "./wal_env"
   import fs.* from "./fs"
 
-  pure val READ_PHASES = Set("read", "wbegin", "write", "syncing", "synced", "failed",
-                             "committed", "rolled")
+  pure val READ_PHASES = Set("read", "wbegin", "write", "committing", "commit_done", "committed",
+                             "failed", "rolled")
   def readers = CONNS.filter(c => READ_PHASES.contains(drv.get(c).ph))
   def window(c: str): Set[int] =
     if (WalFile_max_frame.get(c) < WalFile_min_frame.get(c)) Set()

@@ -93,72 +93,70 @@ module wal_env {
   action Drv_begin_write(c: str): bool = all {
     drv.get(c).ph == "read", WalFile_begin_write_tx(c), goto(c, "wbegin"),
   }
+  // A write txn starts with no dirty pages.
   action Drv_write_result(c: str): bool = all {
-    drv.get(c).ph == "wbegin", WalGen_unchanged, fs' = fs,
+    drv.get(c).ph == "wbegin", WalGen_set_dirty_pages(c, Set()), fs' = fs,
     if (WalFile_begin_write_tx_ret.get(c).tag == "Ok") all {
       gh' = gh.with("ntxn", gh.ntxn + 1),
       drv' = drv.set(c, drv.get(c).with("ph", "write").with("txn", gh.ntxn + 1)),
     } else all { gh' = gh, drv' = drv.set(c, drv.get(c).with("ph", "read")) },
   }
 
-  // pwrite of one frame (pager CommitState::AppendFrames, pager.rs ~4740-4883). The model
-  // runs complete_append_frame (wal.rs:5056) in the same step as the pwrite completion; the
-  // order of completions does not matter because WaitSync waits for all of them.
-  action Drv_append(c: str, p: int, commit: bool): bool = {
+  // The pager marks page p dirty (Pager::add_dirty).
+  action Drv_write_page(c: str, p: int): bool = {
     val d = drv.get(c)
-    val f = WalFile_max_frame.get(c) + 1
-    val wid = gh.frames.keys().size() + 1
-    val fs1 = if (f == 1) begin_write_wal_header(fs, WalHeader_checkpoint_seq) else fs
-    val off = WalFile_frame_offset(f)
     all {
-      d.ph == "write", f <= MAXF,
-      WalFile_complete_append_frame(c, p, f),
-      // One writev of the frame header and body (pager.rs CommitState::PrepareFrames).
-      fs' = fs_pwrite(fs_pwrite(fs1, "wal", off, wid), "wal", off + 1, wid),
-      gh' = gh.with("frames", gh.frames.put(wid, prepare_wal_frame(WalHeader_checkpoint_seq,
-                      if (f > 1) wal_wid(fs.cache, f - 1) else 0, p, if (commit) 1 else 0, d.txn)))
-              .with("tpages", gh.tpages.put(d.txn,
+      d.ph == "write",
+      WalGen_set_dirty_pages(c, Pager_dirty_pages.get(c).union(Set(p))),
+      fs' = fs, drv' = drv,
+      gh' = gh.with("tpages", gh.tpages.put(d.txn,
               (if (gh.tpages.keys().contains(d.txn)) gh.tpages.get(d.txn) else Set()).union(Set(p)))),
-      drv' = drv.set(c, d.with("ph", if (commit) "syncing" else "write")),
-    }
-  }
-  // A pwrite completes with an error: the commit returns the error and the pager rolls back.
-  action Env_pwrite_err(c: str): bool = all {
-    drv.get(c).ph == "write", WalGen_unchanged, goto(c, "failed"),
-  }
-
-  // WAL fsync completes (WalFile::sync callback, wal.rs:4317-4325).
-  action Env_complete_sync_ok(c: str): bool = all {
-    drv.get(c).ph == "syncing",
-    WalGen_set_dirty(c, false),
-    fs' = fs_fsync_ok(fs, "wal"),
-    gh' = gh, drv' = drv.set(c, drv.get(c).with("ph", "synced")),
-  }
-  // fsync error: `dirty` stays true (wal.rs:4320). WaitSync returns the error
-  // (pager.rs:4915-4929).
-  action Env_complete_sync_err(c: str): bool = {
-    nondet part = fs_dirty_of(fs, "wal").powerset().oneOf()
-    all {
-      drv.get(c).ph == "syncing",
-      WalGen_unchanged,
-      fs' = fs_fsync_err(fs, "wal", part),
-      gh' = gh, drv' = drv.set(c, drv.get(c).with("ph", "failed")),
     }
   }
 
-  // CommitState::WalCommitDone (pager.rs:4942-4947) reports the commit as durable.
-  action Drv_commit(c: str): bool = {
+  // ---- commit (pager.rs commit_wal_inner) ----
+  // One generated commit phase. The first phase starts the commit. The model has MAXF frames,
+  // so a commit starts only when its frames fit.
+  def commit_fits(c: str): bool = {
+    val m = if (WalSharedMetadata_max_frame > WalFile_max_frame.get(c)) WalSharedMetadata_max_frame
+            else WalFile_max_frame.get(c)
+    Pager_dirty_pages.get(c).size() > 0 and m + Pager_dirty_pages.get(c).size() <= MAXF
+  }
+  action Drv_commit_step(c: str): bool = {
     val d = drv.get(c)
     all {
-      d.ph == "synced",
-      WalFile_finish_append_frames_commit(c),
+      d.ph == "committing" or (d.ph == "write" and commit_fits(c)),
+      any {
+        Pager_commit_phase_prepare_wal(c), Pager_commit_phase_prepare_wal_sync(c),
+        Pager_commit_phase_get_db_size(c), Pager_commit_phase_scan_and_issue_reads(c),
+        Pager_commit_phase_wait_batched_reads(c), Pager_commit_phase_prepare_frames(c),
+        Pager_commit_phase_wait_writes(c), Pager_commit_phase_wait_sync(c),
+      },
+      fs' = fs, gh' = gh, drv' = drv.set(c, d.with("ph", "committing")),
+    }
+  }
+  // CommitState::WalCommitDone publishes the frames, and commit_wal returns: the commit is
+  // reported durable.
+  action Drv_commit_done(c: str): bool = {
+    val d = drv.get(c)
+    val last = Pager_commit_info.get(c).prepared_frames.foldl(WalFile_max_frame.get(c), (_a, x) => x.final_max_frame)
+    all {
+      d.ph == "committing",
+      Pager_commit_phase_wal_commit_done(c),
       fs' = fs,
       gh' = gh.with("acked", gh.acked.union(Set(d.txn)))
               .with("committed", gh.committed.union(Set(d.txn)))
               .with("ack_with_lost", gh.ack_with_lost or
-                    1.to(WalFile_max_frame.get(c)).exists(f => wal_slots(f).exists(k => fs_lost(fs, "wal").contains(k)))),
-      drv' = drv.set(c, d.with("ph", "committed").with("snap", d.snap.union(Set(d.txn)))),
+                    1.to(last).exists(f => wal_slots(f).exists(k => fs_lost(fs, "wal").contains(k)))),
+      drv' = drv.set(c, d.with("ph", "commit_done").with("snap", d.snap.union(Set(d.txn)))),
     }
+  }
+  action Drv_commit_end(c: str): bool = all {
+    drv.get(c).ph == "commit_done", Pager_commit_wal_end(c), goto(c, "committed"),
+  }
+  // A commit phase returned an error (pager.rs commit_wal calls commit_wal_failed).
+  action Drv_commit_failed(c: str): bool = all {
+    drv.get(c).ph == "committing", Pager_commit_wal_failed(c), goto(c, "failed"),
   }
   // Voluntary rollback, or rollback after a commit error (pager.rs:3718, wal.rs:4382).
   action Drv_rollback(c: str): bool = {
@@ -213,14 +211,46 @@ module wal_env {
   }
 
   // ---- completion of the pending I/O (fs.qnt) ----
-  action Env_io_ok(c: str): bool = all {
-    io.get(c).st == "pending", WalGen_set_io(c, io.get(c).with("st", "ok")),
-    fs' = if (io.get(c).op == "backfill") backfill(c) else fs_io_ok(fs, io.get(c)),
-    gh' = if (io.get(c).op == "backfill")
-            gh.with("bf_upto", WalFile_ongoing_checkpoint.get(c).max_frame)
-              .with("bf_seq", WalHeader_checkpoint_seq)
-          else gh,
-    drv' = drv,
+  action Env_io_ok(c: str): bool = {
+    val x = io.get(c)
+    val ok = x.with("st", "ok")
+    val ap = append_frames(c)
+    all {
+      x.st == "pending",
+      // The completion callback of prepare_wal_finish sets the initialized flag.
+      if (x.op == "header_sync") WalGen_set_io_initialized(c, ok, true) else WalGen_set_io(c, ok),
+      fs' = if (x.op == "backfill") backfill(c)
+            else if (x.op == "append") ap.fs
+            // write_wal_header writes the header and truncates the orphaned frames.
+            else if (x.op == "wal_header") fs_truncate(fs_pwrite(fs, "wal", 0, WalHeader_checkpoint_seq), "wal", 1)
+            else if (x.op == "header_sync") fs_fsync_ok(fs, "wal")
+            else fs_io_ok(fs, x),
+      gh' = if (x.op == "backfill")
+              gh.with("bf_upto", WalFile_ongoing_checkpoint.get(c).max_frame)
+                .with("bf_seq", WalHeader_checkpoint_seq)
+            else if (x.op == "append") gh.with("frames", ap.frames)
+            else gh,
+      drv' = drv,
+    }
+  }
+  // Page k (from 0) of ps in ascending order.
+  pure def nth_page(ps: Set[int], k: int): int = ps.fold(0, (a, p) => if (ps.filter(q => q < p).size() == k) p else a)
+  // The "append" I/O (pager.rs submit_commit_frames) writes one frame for each dirty page.
+  // `arg` is the last frame. Each frame is one writev of the frame header and the page data.
+  // The model gives the frames to the pages in ascending page order.
+  def append_frames(c: str): { fs: Fs, frames: int -> Frame } = {
+    val x = io.get(c)
+    val n = x.pages.size()
+    val first = x.arg - n + 1
+    range(0, n).foldl({ fs: fs, frames: gh.frames }, (s, i) => {
+      val f = first + i
+      val wid = s.frames.keys().size() + 1
+      val off = WalFile_frame_offset(f)
+      { fs: fs_pwrite(fs_pwrite(s.fs, "wal", off, wid), "wal", off + 1, wid),
+        frames: s.frames.put(wid, prepare_wal_frame(WalHeader_checkpoint_seq,
+                  if (f > 1) wal_wid(s.fs.cache, f - 1) else 0, nth_page(x.pages, i),
+                  if (i == n - 1) 1 else 0, drv.get(c).txn)) }
+    })
   }
   // The "backfill" I/O (wal.rs checkpoint_backfill_batch) copies the frames
   // min_frame..=max_frame of the checkpoint to the DB cache in frame order.
@@ -297,12 +327,11 @@ module wal_env {
   action step = {
     nondet c = CONNS.oneOf()
     nondet p = PAGES.oneOf()
-    nondet b = Set(true, false).oneOf()
     nondet m = Set(CheckpointMode_Passive, CheckpointMode_Restart, CheckpointMode_Truncate).oneOf()
     any {
       Drv_begin_read(c), Drv_read_result(c), Drv_end_read(c), Drv_begin_write(c),
-      Drv_write_result(c), Drv_append(c, p, b), Env_pwrite_err(c), Env_complete_sync_ok(c),
-      Env_complete_sync_err(c), Drv_commit(c), Drv_rollback(c), Drv_end_write(c),
+      Drv_write_result(c), Drv_write_page(c, p), Drv_commit_step(c), Drv_commit_done(c),
+      Drv_commit_end(c), Drv_commit_failed(c), Drv_rollback(c), Drv_end_write(c),
       Ckpt_start(c, m),
       Ckpt_step(c), Ckpt_sync_db(c), Ckpt_read_db_identity(c), Ckpt_sync_backfill_proof(c),
       Ckpt_truncate_db(c), Ckpt_truncate_wal(c), Ckpt_publish(c), Ckpt_finalize(c), Ckpt_cleanup(c),

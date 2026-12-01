@@ -10,11 +10,11 @@ module wal_scenarios {
   // new WAL generation, then the process crashes.
   action step_restart_db_sync_err = {
     nondet p = PAGES.oneOf()
-    nondet b = Set(true, false).oneOf()
     any {
       Drv_begin_read("c0"), Drv_read_result("c0"), Drv_end_read("c0"), Drv_begin_write("c0"),
-      Drv_write_result("c0"), Drv_append("c0", p, b), Env_complete_sync_ok("c0"),
-      Drv_commit("c0"), Drv_end_write("c0"),
+      Drv_write_result("c0"), Drv_write_page("c0", p), Drv_commit_step("c0"),
+      Env_io_ok("c0"), Drv_commit_done("c0"), Drv_commit_end("c0"), Drv_commit_failed("c0"),
+      Drv_rollback("c0"), Drv_end_write("c0"),
       Ckpt_start("c1", CheckpointMode_Restart), Env_io_ok("c1"), Ckpt_step("c1"), Ckpt_sync_db("c1"),
       Ckpt_read_db_identity("c1"), Ckpt_sync_backfill_proof("c1"),
       Ckpt_finalize("c1"), Ckpt_cleanup("c1"), Env_io_err("c1"),
@@ -24,11 +24,11 @@ module wal_scenarios {
   // c0 commits and c1 runs PASSIVE checkpoints.
   action step_passive = {
     nondet p = PAGES.oneOf()
-    nondet b = Set(true, false).oneOf()
     any {
       Drv_begin_read("c0"), Drv_read_result("c0"), Drv_end_read("c0"), Drv_begin_write("c0"),
-      Drv_write_result("c0"), Drv_append("c0", p, b), Env_complete_sync_ok("c0"),
-      Drv_commit("c0"), Drv_end_write("c0"),
+      Drv_write_result("c0"), Drv_write_page("c0", p), Drv_commit_step("c0"),
+      Env_io_ok("c0"), Drv_commit_done("c0"), Drv_commit_end("c0"), Drv_commit_failed("c0"),
+      Drv_rollback("c0"), Drv_end_write("c0"),
       all { WalSharedMetadata_max_frame > 0, Ckpt_start("c1", CheckpointMode_Passive) },
       Env_io_ok("c1"), Ckpt_step("c1"),
       Ckpt_sync_db("c1"), Ckpt_read_db_identity("c1"), Ckpt_sync_backfill_proof("c1"),
@@ -38,11 +38,11 @@ module wal_scenarios {
   // c0 commits and c1 runs TRUNCATE checkpoints.
   action step_truncate = {
     nondet p = PAGES.oneOf()
-    nondet b = Set(true, false).oneOf()
     any {
       Drv_begin_read("c0"), Drv_read_result("c0"), Drv_end_read("c0"), Drv_begin_write("c0"),
-      Drv_write_result("c0"), Drv_append("c0", p, b), Env_complete_sync_ok("c0"),
-      Drv_commit("c0"), Drv_end_write("c0"),
+      Drv_write_result("c0"), Drv_write_page("c0", p), Drv_commit_step("c0"),
+      Env_io_ok("c0"), Drv_commit_done("c0"), Drv_commit_end("c0"), Drv_commit_failed("c0"),
+      Drv_rollback("c0"), Drv_end_write("c0"),
       all { WalSharedMetadata_max_frame > 0, Ckpt_start("c1", CheckpointMode_Truncate) },
       Env_io_ok("c1"), Ckpt_step("c1"), Ckpt_truncate_db("c1"), Ckpt_sync_db("c1"),
       Ckpt_truncate_wal("c1"), Ckpt_finalize("c1"), Ckpt_cleanup("c1"),
