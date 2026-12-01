@@ -16,8 +16,8 @@ module wal_scenarios {
       Drv_write_result("c0"), Drv_append("c0", p, b), Env_complete_sync_ok("c0"),
       Drv_commit("c0"), Drv_end_write("c0"),
       Ckpt_acquire("c1", CheckpointMode_Restart), Ckpt_acquired("c1"), Ckpt_determine("c1"),
-      Ckpt_backfill("c1"), Ckpt_restart("c1"), Ckpt_restart_done("c1"),
-      Env_db_sync_err("c1"), Ckpt_release("c1"),
+      Ckpt_backfill("c1"), Ckpt_determine_result("c1"), Ckpt_finalize("c1"),
+      Env_db_sync_err("c1"), Ckpt_release("c1"), Ckpt_abort("c1"),
       all { WalHeader_checkpoint_seq > 0, gh.acked.size() > 0, Env_crash },
     }
   }

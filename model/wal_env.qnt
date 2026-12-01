@@ -68,56 +68,6 @@ module wal_env {
     drv' = CONNS.mapBy(_ => IDLE),
   }
 
-  action Gen_set_dirty(c: str, d: bool): bool = all {
-    WalGen_ok' = WalGen_ok,
-    WalFile_checkpoint_guard' = WalFile_checkpoint_guard,
-    WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
-    WalFile_dirty' = WalFile_dirty.set(c, d),
-    WalFile_max_frame' = WalFile_max_frame,
-    WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
-    WalFile_min_frame' = WalFile_min_frame,
-    WalFile_transaction_count' = WalFile_transaction_count,
-    WalFile_write_lock_held' = WalFile_write_lock_held,
-    WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
-    WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
-    WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
-    WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
-    WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
-    WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
-    WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
-    InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
-    WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
-    WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
-    WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
-    WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
-    WalFile_restart_log_ret' = WalFile_restart_log_ret,
-  }
-
-  action Gen_set_checkpoint_guard(c: str, g: { tag: str, v: CheckpointLocks }): bool = all {
-    WalGen_ok' = WalGen_ok,
-    WalFile_checkpoint_guard' = WalFile_checkpoint_guard.set(c, g),
-    WalFile_checkpoint_seq' = WalFile_checkpoint_seq,
-    WalFile_dirty' = WalFile_dirty,
-    WalFile_max_frame' = WalFile_max_frame,
-    WalFile_max_frame_read_lock_index' = WalFile_max_frame_read_lock_index,
-    WalFile_min_frame' = WalFile_min_frame,
-    WalFile_transaction_count' = WalFile_transaction_count,
-    WalFile_write_lock_held' = WalFile_write_lock_held,
-    WalHeader_checkpoint_seq' = WalHeader_checkpoint_seq,
-    WalSharedMetadata_max_frame' = WalSharedMetadata_max_frame,
-    WalSharedMetadata_nbackfills' = WalSharedMetadata_nbackfills,
-    WalSharedMetadata_transaction_count' = WalSharedMetadata_transaction_count,
-    WalSharedRuntime_checkpoint_lock' = WalSharedRuntime_checkpoint_lock,
-    WalSharedRuntime_read_locks' = WalSharedRuntime_read_locks,
-    WalSharedRuntime_write_lock' = WalSharedRuntime_write_lock,
-    InProcessWalCoordination_acquire_checkpoint_guard_ret' = InProcessWalCoordination_acquire_checkpoint_guard_ret,
-    WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
-    WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
-    WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
-    WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
-    WalFile_restart_log_ret' = WalFile_restart_log_ret,
-  }
-
   action goto(c: str, ph: str): bool = all { fs' = fs, gh' = gh, drv' = drv.set(c, drv.get(c).with("ph", ph)) }
 
   // ---- read and write transactions (pager begin_read_tx / begin_write_tx) ----
@@ -173,7 +123,7 @@ module wal_env {
   // WAL fsync completes (WalFile::sync callback, wal.rs:4317-4325).
   action Env_complete_sync_ok(c: str): bool = all {
     drv.get(c).ph == "syncing",
-    Gen_set_dirty(c, false),
+    WalGen_set_dirty(c, false),
     fs' = fs_fsync_ok(fs, "wal"),
     gh' = gh, drv' = drv.set(c, drv.get(c).with("ph", "synced")),
   }
@@ -235,7 +185,7 @@ module wal_env {
       drv.get(c).ph == "ck_acq", fs' = fs,
       // CheckpointLocks::new (wal.rs) stores the guard in WalFile.checkpoint_guard.
       if (r.tag == "Ok") all {
-        Gen_set_checkpoint_guard(c, { tag: "Some", v:
+        WalGen_set_checkpoint_guard(c, { tag: "Some", v:
           if (r.v == CoordinationCheckpointGuardKind_Writer) CheckpointLocks_Writer else CheckpointLocks_Read0 }),
         gh' = gh.with("ck_kind", r.v), drv' = drv.set(c, drv.get(c).with("ph", "ck_det")),
       } else all { WalGen_unchanged, gh' = gh.with("ck_owner", ""), drv' = drv.set(c, IDLE) },
@@ -249,28 +199,27 @@ module wal_env {
     val safe = WalFile_determine_max_safe_checkpoint_frame_ret.get(c)
     val nb = WalSharedMetadata_nbackfills
     val fr = range(nb + 1, safe + 1).select(f => has_frame(f))
-    val restart = CheckpointMode_is_Restart(gh.ck_mode)
     all {
-      drv.get(c).ph == "ck_bf", WalGen_unchanged,
+      drv.get(c).ph == "ck_bf",
+      WalGen_set_ongoing_checkpoint(c,
+        { min_frame: nb + 1, max_frame: safe, state: CheckpointState_DetermineResult }),
       fs' = fr.foldl(fs, (s, f) => fs_pwrite(s, "db", frame(f).page, frame(f).txn)),
       gh' = gh.with("bf_upto", safe).with("ck_safe", safe),
-      // DetermineResult: RESTART needs everything backfilled, else Busy (wal.rs:5329).
-      drv' = drv.set(c, drv.get(c).with("ph",
-               if (not(restart)) "ck_sync"
-               else if (safe < WalSharedMetadata_max_frame) "ck_rel" else "ck_rs")),
+      drv' = drv.set(c, drv.get(c).with("ph", "ck_dr")),
     }
   }
-  // RESTART runs restart_log in DetermineResult (wal.rs:5341), before the DB fsync.
-  action Ckpt_restart(c: str): bool = all {
-    drv.get(c).ph == "ck_rs", WalFile_restart_log(c), goto(c, "ck_rs2"),
+  // On an error, cleanup_after_checkpoint_failure (pager.rs) calls abort_checkpoint.
+  action Ckpt_determine_result(c: str): bool = all {
+    drv.get(c).ph == "ck_dr", WalFile_checkpoint_determine_result(c, gh.ck_mode), goto(c, "ck_dr2"),
   }
-  // Finalize: unlock_after_restart (wal.rs:5355) releases read marks 1..4.
-  action Ckpt_restart_done(c: str): bool = all {
-    drv.get(c).ph == "ck_rs2", fs' = fs,
-    if (WalFile_restart_log_ret.get(c).tag == "Ok") all {
-      InProcessWalCoordination_end_restart,
-      gh' = gh.with("bf_upto", 0), drv' = drv.set(c, drv.get(c).with("ph", "ck_sync")),
-    } else all { WalGen_unchanged, gh' = gh, drv' = drv.set(c, drv.get(c).with("ph", "ck_rel")) },
+  action Ckpt_finalize(c: str): bool = all {
+    drv.get(c).ph == "ck_dr2", fs' = fs,
+    if (WalFile_checkpoint_determine_result_ret.get(c).tag == "Ok") all {
+      WalFile_checkpoint_finalize(c, gh.ck_mode),
+      // restart_log ran in DetermineResult: the backfilled frames are no longer in the WAL.
+      gh' = if (CheckpointMode_is_Restart(gh.ck_mode)) gh.with("bf_upto", 0) else gh,
+      drv' = drv.set(c, drv.get(c).with("ph", "ck_sync")),
+    } else all { WalGen_unchanged, gh' = gh, drv' = drv.set(c, drv.get(c).with("ph", "ck_abort")) },
   }
   // SyncDbFile (pager.rs:5399). The checkpoint guard is still held (wal.rs:5384).
   action Env_db_sync_ok(c: str): bool = all {
@@ -280,8 +229,8 @@ module wal_env {
     drv' = drv.set(c, drv.get(c).with("ph",
              if (CheckpointMode_is_Restart(gh.ck_mode)) "ck_rel" else "ck_pub")),
   }
-  // DB fsync error: assumed to end the checkpoint with an error that releases the guard
-  // (not checked against the pager error path).
+  // DB fsync error: cleanup_after_checkpoint_failure (pager.rs:5174) drops the result
+  // (Ckpt_release) and then calls abort_checkpoint (Ckpt_abort).
   action Env_db_sync_err(c: str): bool = {
     nondet part = fs_dirty_of(fs, "db").powerset().oneOf()
     all {
@@ -294,11 +243,22 @@ module wal_env {
   action Ckpt_publish(c: str): bool = all {
     drv.get(c).ph == "ck_pub", WalFile_publish_backfill(c, gh.ck_safe), goto(c, "ck_rel"),
   }
-  action Ckpt_release(c: str): bool = all {
-    drv.get(c).ph == "ck_rel",
-    // Every exit takes the guard out of WalFile.checkpoint_guard and drops it, and the
-    // Drop of CheckpointLocks releases the locks. abort_checkpoint is that take and drop.
-    WalFile_abort_checkpoint(c),
+  // The pager drops the CheckpointResult, and the Drop of the CheckpointLocks in
+  // maybe_guard (wal.rs) releases the locks that finalize kept for the DB fsync.
+  action Ckpt_release(c: str): bool = {
+    val g = WalFile_checkpoint_finalize_ret.get(c).v.v.maybe_guard
+    all {
+      drv.get(c).ph == "ck_rel", fs' = fs, gh' = gh,
+      if (g.tag == "Some") InProcessWalCoordination_release_checkpoint_guard(
+        if (g.v == CheckpointLocks_Writer) CoordinationCheckpointGuardKind_Writer
+        else CoordinationCheckpointGuardKind_Read0)
+      else WalGen_unchanged,
+      drv' = drv.set(c, drv.get(c).with("ph", "ck_abort")),
+    }
+  }
+  // abort_checkpoint takes WalFile.checkpoint_guard and drops it, and resets the state.
+  action Ckpt_abort(c: str): bool = all {
+    drv.get(c).ph == "ck_abort", WalFile_abort_checkpoint(c),
     fs' = fs, gh' = gh.with("ck_owner", ""), drv' = drv.set(c, IDLE),
   }
 
@@ -321,6 +281,7 @@ module wal_env {
       WalFile_max_frame' = CONNS.mapBy(_ => 0),
       WalFile_max_frame_read_lock_index' = CONNS.mapBy(_ => 18446744073709551615),
       WalFile_min_frame' = CONNS.mapBy(_ => 0),
+      WalFile_ongoing_checkpoint' = CONNS.mapBy(_ => { min_frame: 0, max_frame: 0, state: CheckpointState_Start }),
       WalFile_transaction_count' = CONNS.mapBy(_ => 0),
       WalFile_write_lock_held' = CONNS.mapBy(_ => false),
       WalHeader_checkpoint_seq' = hd2,
@@ -334,6 +295,8 @@ module wal_env {
       WalFile_try_begin_read_tx_ret' = WalFile_try_begin_read_tx_ret,
       WalFile_begin_write_tx_ret' = WalFile_begin_write_tx_ret,
       WalFile_finish_append_frames_commit_ret' = WalFile_finish_append_frames_commit_ret,
+      WalFile_checkpoint_determine_result_ret' = WalFile_checkpoint_determine_result_ret,
+      WalFile_checkpoint_finalize_ret' = WalFile_checkpoint_finalize_ret,
       WalFile_determine_max_safe_checkpoint_frame_ret' = WalFile_determine_max_safe_checkpoint_frame_ret,
       WalFile_restart_log_ret' = WalFile_restart_log_ret,
       fs' = s,
@@ -357,8 +320,8 @@ module wal_env {
       Drv_write_result(c), Drv_append(c, p, b), Env_pwrite_err(c), Env_complete_sync_ok(c),
       Env_complete_sync_err(c), Drv_commit(c), Drv_rollback(c), Drv_end_write(c),
       Ckpt_acquire(c, m), Ckpt_acquired(c), Ckpt_determine(c), Ckpt_backfill(c),
-      Ckpt_restart(c), Ckpt_restart_done(c), Env_db_sync_ok(c), Env_db_sync_err(c),
-      Ckpt_publish(c), Ckpt_release(c), Env_crash,
+      Ckpt_determine_result(c), Ckpt_finalize(c), Env_db_sync_ok(c), Env_db_sync_err(c),
+      Ckpt_publish(c), Ckpt_release(c), Ckpt_abort(c), Env_crash,
     }
   }
 }

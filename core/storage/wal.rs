@@ -61,6 +61,7 @@ pub struct RollbackTo {
     pub checkpoint_seq: u32,
 }
 
+#[quint(record)]
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointResult {
     /// max frame in the WAL after checkpoint
@@ -88,6 +89,7 @@ impl Drop for CheckpointResult {
 }
 
 impl CheckpointResult {
+    #[quint(inline)]
     pub fn new(
         wal_max_frame: u64,
         wal_total_backfilled: u64,
@@ -105,9 +107,11 @@ impl CheckpointResult {
         }
     }
 
+    #[quint(inline)]
     pub const fn everything_backfilled(&self) -> bool {
         self.wal_max_frame == self.wal_total_backfilled
     }
+    #[quint(inline)]
     pub fn should_truncate(&self) -> bool {
         // TRUNCATE should also clear any stale WAL bytes when the log was restarted
         // (wal_max_frame=0) but the file still contains old frames.
@@ -177,6 +181,7 @@ pub enum CheckpointMode {
 }
 
 impl CheckpointMode {
+    #[quint(inline)]
     pub(crate) fn should_restart_log(&self) -> bool {
         matches!(
             self,
@@ -185,6 +190,7 @@ impl CheckpointMode {
     }
     /// All modes other than Passive require a complete backfilling of all available frames
     /// from `shared.metadata.nbackfills + 1 -> shared.metadata.max_frame`
+    #[quint(inline)]
     fn require_all_backfilled(&self) -> bool {
         !matches!(self, CheckpointMode::Passive { .. })
     }
@@ -2623,6 +2629,7 @@ impl ShmWalCoordination {
     }
 }
 
+#[quint(sum)]
 #[derive(Debug, Clone)]
 pub enum CheckpointState {
     Start,
@@ -2638,6 +2645,7 @@ pub enum CheckpointState {
     /// Final cleanup: release locks, clear internal state, return result.
     /// WAL truncation (if needed) is handled by pager.rs via truncate_wal() AFTER the DB is synced.
     Finalize {
+        #[quint(payload)]
         checkpoint_result: Option<CheckpointResult>,
     },
 }
@@ -2756,24 +2764,31 @@ impl std::ops::DerefMut for WriteBatch {
 }
 
 /// Information and structures for processing a checkpoint operation.
+#[quint(record)]
 struct OngoingCheckpoint {
     /// Used for benchmarking/debugging a checkpoint operation.
+    #[quint(skip)]
     time: MonotonicInstant,
     /// minimum frame number to be backfilled by this checkpoint operation.
     min_frame: u64,
     /// maximum safe frame number that will be backfilled by this checkpoint operation.
     max_frame: u64,
     /// cursor used to iterate through all the pages that might have a frame in the safe range
+    #[quint(skip)]
     current_page: u64,
     /// State of the checkpoint
     state: CheckpointState,
     /// Batch repreesnts a collection of pages to be backfilled to the DB file.
+    #[quint(skip)]
     pending_writes: WriteBatch,
     /// Read operations currently ongoing.
+    #[quint(skip)]
     inflight_reads: Vec<InflightRead>,
     /// Array of atomic counters representing write operations that are currently in flight.
+    #[quint(skip)]
     inflight_writes: Vec<InflightWriteBatch>,
     /// List of all page_id + frame_id combinations to be backfilled
+    #[quint(skip)]
     pages_to_checkpoint: Vec<(u64, u64)>,
 }
 
@@ -2803,6 +2818,7 @@ impl OngoingCheckpoint {
     }
 
     #[inline]
+    #[quint(opaque)]
     /// Whether the backfilling/IO process is entirely completed during checkpoint processing.
     fn complete(&self) -> bool {
         (self.current_page as usize) >= self.pages_to_checkpoint.len()
@@ -2907,6 +2923,7 @@ pub struct WalFile {
     #[quint(var)]
     write_lock_held: AtomicBool,
 
+    #[quint(var)]
     ongoing_checkpoint: RwLock<OngoingCheckpoint>,
     /// This is the index to the read_lock in WalFileShared that we are holding. This lock contains
     /// the max frame for this connection.
@@ -5384,6 +5401,7 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::DetermineResult. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
+    #[quint(action, ret)]
     fn checkpoint_determine_result(
         &self,
         mode: CheckpointMode,
@@ -5430,6 +5448,7 @@ impl WalFile {
 
     /// One step of checkpoint_inner in CheckpointState::Finalize. It returns `Done(None)`
     /// when checkpoint_inner must run the step of the next state.
+    #[quint(action, ret)]
     fn checkpoint_finalize(&self, mode: CheckpointMode) -> IOResultOr<Option<CheckpointResult>> {
         // NOTE: For TRUNCATE mode, WAL truncation is NOT done here.
         // It is deferred to pager.rs after the DB file has been synced,
@@ -5440,15 +5459,15 @@ impl WalFile {
         if mode.should_restart_log() {
             Self::unlock_after_restart(&self.coordination, None);
         }
-        let mut checkpoint_result = {
-            let mut oc = self.ongoing_checkpoint.write();
-            let CheckpointState::Finalize {
-                checkpoint_result, ..
-            } = &mut oc.state
-            else {
-                panic!("unexpected state");
-            };
-            checkpoint_result.take().unwrap()
+        // The state becomes Start at the end of this step, which has no yield point.
+        let CheckpointState::Finalize {
+            checkpoint_result: Some(mut checkpoint_result),
+        } = std::mem::replace(
+            &mut self.ongoing_checkpoint.write().state,
+            CheckpointState::Start,
+        )
+        else {
+            panic!("unexpected state");
         };
         // increment wal epoch to ensure no stale pages are used for backfilling
         self.increment_checkpoint_epoch();
@@ -5630,6 +5649,7 @@ impl WalFile {
     }
 
     // unlock shared read locks taken by RESTART/TRUNCATE checkpoint modes
+    #[quint(inline)]
     fn unlock_after_restart(coordination: &Arc<dyn WalCoordination>, e: Option<&LimboError>) {
         coordination.end_restart();
         if let Some(e) = e {
