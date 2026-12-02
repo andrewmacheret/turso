@@ -4024,7 +4024,8 @@ impl PostgreSQLTranslator {
                     .ok_or_else(|| ParseError::internal_error("AIndirection missing arg"))?;
                 let mut expr = self.translate_expr(arg)?;
                 // Each indirection step is either an index (AIndices) or a field name (String)
-                for step in &indirection.indirection {
+                for (step_index, step) in indirection.indirection.iter().enumerate() {
+                    let is_first_step = step_index == 0;
                     match &step.node {
                         Some(pg_query::protobuf::node::Node::AIndices(indices)) => {
                             if indices.is_slice {
@@ -4064,8 +4065,13 @@ impl PostgreSQLTranslator {
                                     ParseError::internal_error("Array subscript missing index")
                                 })?;
                                 let index_expr = self.translate_expr(index_node)?;
+                                let function = if is_first_step {
+                                    "subscript_element"
+                                } else {
+                                    "array_element"
+                                };
                                 expr = ast::Expr::FunctionCall {
-                                    name: exact_name("array_element"),
+                                    name: exact_name(function),
                                     distinctness: None,
                                     args: vec![Box::new(expr), Box::new(index_expr)],
                                     order_by: vec![],
@@ -13501,7 +13507,7 @@ mod tests {
                 let col = &columns[0];
                 if let ast::ResultColumn::Expr(expr, _) = col {
                     if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "array_element");
+                        assert_eq!(name.as_str(), "subscript_element");
                         assert_eq!(args.len(), 2);
                     } else {
                         panic!("Expected FunctionCall for tags[1], got: {expr:?}");

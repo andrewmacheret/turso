@@ -422,6 +422,7 @@ pub(crate) fn resolve_builtin_function_name(
         // Array construction / element access (desugared from syntax)
         "array" => Ok(Some(Func::Scalar(ScalarFunc::Array))),
         "array_element" => Ok(Some(Func::Scalar(ScalarFunc::ArrayElement))),
+        "subscript_element" => Ok(Some(Func::Scalar(ScalarFunc::SubscriptElement))),
         "array_set_element" => Ok(Some(Func::Scalar(ScalarFunc::ArraySetElement))),
         // Array functions
         "array_length" => Ok(Some(Func::Scalar(ScalarFunc::ArrayLength))),
@@ -463,7 +464,10 @@ pub fn call_builtin_scalar(
 ) -> crate::Result<Value> {
     let connection = context.connection;
     match func {
-        ScalarFunc::Array | ScalarFunc::ArrayElement | ScalarFunc::ArraySetElement => {
+        ScalarFunc::Array
+        | ScalarFunc::ArrayElement
+        | ScalarFunc::SubscriptElement
+        | ScalarFunc::ArraySetElement => {
             unreachable!("desugared to dedicated instructions, not Function")
         }
         ScalarFunc::Coalesce | ScalarFunc::IfNull | ScalarFunc::Iif => {

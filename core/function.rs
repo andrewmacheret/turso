@@ -1111,6 +1111,7 @@ pub enum ScalarFunc {
     // Array construction / element access (desugared from ARRAY[…] and expr[n] syntax)
     Array,
     ArrayElement,
+    SubscriptElement,
     ArraySetElement,
     // Array utility functions
     ArrayLength,
@@ -1241,6 +1242,7 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::DateDiff => true,
             ScalarFunc::Array
             | ScalarFunc::ArrayElement
+            | ScalarFunc::SubscriptElement
             | ScalarFunc::ArraySetElement
             | ScalarFunc::ArrayLength
             | ScalarFunc::Cardinality
@@ -1282,7 +1284,7 @@ impl ScalarFunc {
             // A real for a real argument; see MathFunc::result_type.
             Self::Round => ResultType::RealForARealArgument,
             Self::Substr | Self::Substring => ResultType::TextOrBlobLikeTheFirstArgument,
-            Self::ArrayElement => ResultType::ElementOfTheFirstArgument,
+            Self::ArrayElement | Self::SubscriptElement => ResultType::ElementOfTheFirstArgument,
             // CAST is translated as an expression, never called by name.
             Self::Cast
             | Self::StructExtractFunc
@@ -1508,6 +1510,7 @@ impl ScalarFunc {
             | Self::DateMinus
             | Self::DateDiff
             | Self::ArrayElement
+            | Self::SubscriptElement
             | Self::ArrayLength
             | Self::Cardinality
             | Self::ArrayLower
@@ -1646,6 +1649,7 @@ impl Display for ScalarFunc {
             Self::DateDiff => "date_diff",
             Self::Array => "array",
             Self::ArrayElement => "array_element",
+            Self::SubscriptElement => "subscript_element",
             Self::ArraySetElement => "array_set_element",
             Self::ArrayLength => "array_length",
             Self::Cardinality => "cardinality",
@@ -1683,6 +1687,7 @@ impl ScalarFunc {
             Self::Cast
                 | Self::Array
                 | Self::ArrayElement
+                | Self::SubscriptElement
                 | Self::ArraySetElement
                 | Self::StatInit
                 | Self::StatPush
@@ -1798,7 +1803,7 @@ impl ScalarFunc {
             Self::NumericFit => &[3],
             // Array construction / element access
             Self::Array => &[-1], // variable arity
-            Self::ArrayElement => &[2],
+            Self::ArrayElement | Self::SubscriptElement => &[2],
             Self::ArraySetElement => &[3],
             // Array functions
             Self::ArrayLength => &[1, 2],

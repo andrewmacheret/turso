@@ -1489,7 +1489,12 @@ fn translate_function_call_expr(
                 ScalarFunc::ArrayElement => {
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
                                 [array_reg <- 0, index_reg <- 1],
-                                Insn::ArrayElement { array_reg, index_reg, dest: target_register })
+                                Insn::ArrayElement { array_reg, index_reg, dest: target_register, text_subscript: false })
+                }
+                ScalarFunc::SubscriptElement => {
+                    translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
+                                [array_reg <- 0, index_reg <- 1],
+                                Insn::ArrayElement { array_reg, index_reg, dest: target_register, text_subscript: true })
                 }
                 ScalarFunc::ArraySetElement => {
                     translate_fixed_insn!(program, referenced_tables, resolver, args, target_register,
